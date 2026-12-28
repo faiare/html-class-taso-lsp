@@ -91,14 +91,6 @@ pub fn is_config(path: &Path) -> bool {
     rest.is_some_and(|extension| ["js", "cjs", "mjs", "ts", "cts", "mts"].contains(&extension))
 }
 
-/// 抽出の入口になりうるファイルか。v3 の設定か、Tailwind を直に読み込むスタイルシート。
-///
-/// ほかのファイルとのつながりを見て決めるには、[`entries`] を使う。
-#[must_use]
-pub fn is_entry(path: &Path, sheet: &Sheet) -> bool {
-    is_config(path) || is_stylesheet(path) && sheet.imports.iter().any(is_tailwind)
-}
-
 fn is_stylesheet(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "css")
 }
@@ -110,7 +102,7 @@ fn is_tailwind(import: &Import) -> bool {
     part.is_some_and(|part| part.is_empty() || part.starts_with('/') && part != "/preflight")
 }
 
-/// `files` のうちの、抽出の入口。
+/// `files` のうちの、抽出の入口。v3 の設定と、Tailwind を読み込むスタイルシート。
 ///
 /// Tailwind を読み込むスタイルシートが、ほかから `@import` で読み込まれていれば、読み込む側だけを入口に
 /// する。テーマの続きは、たいてい読み込む側に書かれている。たどれるのは相対の指定だけ。

@@ -7,7 +7,7 @@
 
 import { dirname, toFileUrl } from 'taso:paths';
 import { builtin, builtinName, provide, tick } from 'taso:node';
-import { IMPORT, REQUIRE, find, mustFind, packageOf } from 'taso:packages';
+import { IMPORT, REQUIRE, mustFind, packageOf } from 'taso:packages';
 
 const host = globalThis.__host;
 
@@ -267,10 +267,9 @@ function describe(meta, name) {
   meta.resolve = id => (builtinName(id) ? `node:${builtinName(id)}` : toFileUrl(mustFind(id, dirname(name), IMPORT)));
 }
 
-const createRequire = file => requireFrom(find(String(file?.href ?? file), '/', REQUIRE) ?? fileOf(file));
 const fileOf = file => builtin('url').fileURLToPath(/^file:/.test(String(file)) ? file : toFileUrl(String(file)));
 provide('module', {
-  builtinModules: [], createRequire, isBuiltin: id => builtinName(id) !== undefined,
+  builtinModules: [], createRequire: file => requireFrom(fileOf(file)), isBuiltin: id => builtinName(id) !== undefined,
 });
 
 Object.defineProperty(globalThis, '__taso', {

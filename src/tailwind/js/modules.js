@@ -131,6 +131,21 @@ const preparing = new Set();
 /** 本文の途中のもの。 */
 const running = new Set();
 
+/** `import` と `module.exports =` を混ぜた設定の、`module`。jiti では動くので、書かれていることがある。 */
+const mixed = new Map();
+
+function moduleOf(file) {
+  if (!mixed.has(file)) mixed.set(file, { exports: {}, filename: file, id: file });
+  return mixed.get(file);
+}
+
+/** ESM の `file` の結果。`module.exports` に書かれていれば、それを使う。 */
+function resultOf(file, namespace) {
+  const exports = mixed.get(file)?.exports;
+  const isWritten = exports !== undefined && (typeof exports !== 'object' || Object.keys(exports ?? {}).length > 0);
+  return isWritten ? exports : namespace;
+}
+
 /** ESM の `file` からたどれる CommonJS を、すべて動かしておく。 */
 function prepare(file) {
   if (links.has(file) || preparing.has(file)) return;
@@ -167,7 +182,9 @@ function requireModule(file) {
   if (isBusy(file)) {
     throw Object.assign(new Error(`cannot require() ${file} in a cycle`), { code: 'ERR_REQUIRE_CYCLE_MODULE' });
   }
-  return toCommonJs(host.importNow(file));
+  const namespace = host.importNow(file);
+  const exports = resultOf(file, namespace);
+  return exports === namespace ? toCommonJs(namespace) : exports;
 }
 
 /** 設定かプラグインの、`default`。 */
@@ -175,7 +192,7 @@ export async function importDefault(file) {
   let exports;
   if (isModule(file)) {
     prepare(file);
-    exports = await import(file);
+    exports = resultOf(file, await import(file));
   } else {
     exports = load(file);
   }
@@ -225,10 +242,12 @@ function scope(file, text) {
   const values = {
     __dirname: JSON.stringify(dirname(file)),
     __filename: JSON.stringify(file),
+    module: `__taso.moduleOf(${JSON.stringify(file)})`,
+    exports: `__taso.moduleOf(${JSON.stringify(file)}).exports`,
     require: `__taso.requireFrom(${JSON.stringify(file)})`,
   };
   const isMissing = name =>
-    text.includes(name) && !new RegExp(`\\b(?:const|let|var|function)\\s+${name}\\b`).test(text);
+    new RegExp(`(?<![.\\w$])${name}\\b`).test(text) && !new RegExp(`\\b(?:const|let|var|function|class)\\s+${name}\\b`).test(text);
   const used = Object.entries(values).filter(([name]) => isMissing(name));
   return used.map(([name, value]) => `const ${name} = ${value};`).join('');
 }
@@ -257,7 +276,7 @@ provide('module', {
 Object.defineProperty(globalThis, '__taso', {
   value: Object.freeze({
     begin: file => running.add(file), describe, end: file => running.delete(file),
-    exportsOf, moduleSource, requireFrom, resolveImport, tick,
+    exportsOf, moduleOf, moduleSource, requireFrom, resolveImport, tick,
   }),
 });
 
@@ -266,7 +285,7 @@ export function explain(error) {
   if (!(error instanceof Error)) return `threw ${builtin('util').inspect(error)}`;
   const places = String(error.stack ?? '').match(/(?:[A-Za-z]:)?\/[^\n()]*?:\d+(?::\d+)?/g) ?? [];
   const place = places.find(place => !isInstalled(place)) ?? places[0];
-  const message = `${error.name}: ${error.message}`;
+  const message = error.name === 'Error' ? error.message : `${error.name}: ${error.message}`;
   return place && !message.includes(place) ? `${message} (at ${place})` : message;
 }
 

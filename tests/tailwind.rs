@@ -133,6 +133,7 @@ fn configurations_are_read_in_every_module_format() {
         ("tailwind.config.ts", mixed),
         ("tailwind.config.ts", typed),
         ("tailwind.config.mts", typed),
+        ("tailwind.config.ts", written),
         ("tailwind.config.cts", assigned),
         ("tailwind.config.mjs", awaited),
         ("tailwind.config.js", mismatched),

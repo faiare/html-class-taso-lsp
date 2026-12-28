@@ -92,17 +92,15 @@ impl Index {
     /// 入口の増減を、`entries` に写す。
     fn find_entries(&mut self) {
         let mut before = std::mem::take(&mut self.entries);
-        let entries = self
-            .files
-            .iter()
-            .filter(|(path, summary)| tailwind::is_entry(path, &summary.sheet));
-        let entries = entries.map(|(path, _)| {
+        let files = self.files.iter();
+        let entries = tailwind::entries(files.map(|(path, file)| (path.as_path(), &file.sheet)));
+        let entries = entries.into_iter().map(|path| {
             let entry = before.remove(path).unwrap_or(Entry {
                 catalog: None,
                 is_pending: true,
                 is_running: false,
             });
-            (path.clone(), entry)
+            (path.to_owned(), entry)
         });
         self.entries = entries.collect();
     }

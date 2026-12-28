@@ -58,7 +58,7 @@ fn the_server_survives_its_children() {
 }
 
 /// 囲えなかったときの記録。
-const UNCONFINED: &str = "without a sandbox";
+const UNCONFINED: &str = "does not fully confine";
 
 /// すでに囲われた中では、macOS は重ねて囲わせない。
 #[cfg(target_os = "macos")]
@@ -104,11 +104,13 @@ fn the_running_child_is_confined() {
         .unwrap();
     let status = format!("/proc/{}/status", child.id());
     let limit = Instant::now() + Duration::from_secs(10);
-    // 囲うときに、いつも立てる。
-    while !fs::read_to_string(&status)
-        .unwrap()
-        .contains("NoNewPrivs:\t1")
-    {
+    // 囲うときに、いつも立てるものと、seccomp。
+    let is_confined = |status: &str| {
+        ["NoNewPrivs:\t1", "Seccomp:\t2"]
+            .iter()
+            .all(|line| status.contains(line))
+    };
+    while !is_confined(&fs::read_to_string(&status).unwrap()) {
         assert!(Instant::now() < limit);
         thread::sleep(Duration::from_millis(20));
     }

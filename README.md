@@ -70,14 +70,15 @@ Before that process runs any code of the project, the operating system takes awa
 not be able to do, in case it escapes from the JavaScript engine:
 
 - On macOS, the process cannot write files, use the network or start programs.
-- On Linux, this uses [Landlock](https://docs.kernel.org/userspace-api/landlock.html), and depends on
-  the kernel: writing files and starting programs are blocked since 5.13, truncating files since 6.2,
-  and TCP since 6.7. Other kinds of network access, such as UDP, are not blocked by most kernels, and
-  neither is changing the permissions of your files.
+- On Linux, the process cannot use the network, start programs, reach other processes, or change the
+  permissions, owner or times of files. This uses seccomp. Writing files is blocked by
+  [Landlock](https://docs.kernel.org/userspace-api/landlock.html), which needs Linux 5.13 or later
+  (6.2 or later to block truncating files as well).
 
-Where this is not available, the server says so once in the log and extracts the list without it. This
-happens with older kernels, in containers that do not allow Landlock, on Windows (without the message),
-and on macOS when the server itself already runs in a sandbox.
+Where a part of this is not available, the server says once in the log what is missing, and extracts
+the list without it. This happens with older kernels, in containers that do not allow Landlock or
+seccomp, and on macOS when the server itself already runs in a sandbox. On Windows, nothing of this
+applies.
 
 ## Installation
 

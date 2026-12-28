@@ -3,7 +3,7 @@
 //! 設定は何をするか分からない。処理系ごと落ちることも、途中で止められないこともある。そこで、自分自身を
 //! 起動して、その中で動かす。親は時間と返すものの長さを、子はメモリを見張り、超えたら子を終わらせる。
 //!
-//! 子は、設定を動かす前に、OS の機能で自分を囲う（`confine.rs`）。囲えなければ、そう知らせて続ける。
+//! 子は、設定を動かす前に、OS の機能で自分を囲う（`confine.rs`）。足りなければ、何が足りないかを知らせて続ける。
 //!
 //! 子の標準入力は、親が終わったことを知るためだけに使う。親がどう終わっても閉じる。
 
@@ -46,7 +46,7 @@ const PASSED: &[&str] = if cfg!(windows) {
 pub struct Worker {
     program: PathBuf,
     time: Duration,
-    /// 囲えないことを、もう記録したか。入口ごとに繰り返さない。
+    /// 囲いの足りないことを、もう記録したか。入口ごとに繰り返さない。
     has_noted: Arc<AtomicBool>,
 }
 
@@ -142,7 +142,7 @@ impl Worker {
         {
             let cause = String::from_utf8_lossy(note);
             log::write(&format!(
-                "tailwind: extracting without a sandbox of the operating system: {cause}"
+                "tailwind: the operating system does not fully confine the extraction: {cause}"
             ));
         }
         let errors = errors.unwrap_or_default();
@@ -204,7 +204,7 @@ impl Stream {
     }
 }
 
-/// 子の標準出力の、囲えなかった理由と、結果の JSON。理由は、あるときだけ初めの行にある。JSON は改行を含まない。
+/// 子の標準出力の、囲いの足りない所と、結果の JSON。足りない所は、あるときだけ初めの行にある。JSON は改行を含まない。
 fn split_note(written: &[u8]) -> (Option<&[u8]>, &[u8]) {
     match written.iter().position(|byte| *byte == b'\n') {
         Some(end) => (Some(&written[..end]), &written[end + 1..]),
@@ -285,7 +285,7 @@ fn entry(mut arguments: impl Iterator<Item = OsString>) -> Result<PathBuf, Failu
 }
 
 /// このプロセスの全体に効く設定。ほかのスレッドを作る前で、設定の JavaScript を動かす前に、1 度だけ呼ぶ。
-/// 返すのは、囲えなかった理由。
+/// 返すのは、囲いの足りない所。
 pub(super) fn set_up_process() -> Result<(), String> {
     // メモリの足りない機械では、親より先に終わらされるようにする。
     if cfg!(target_os = "linux") {

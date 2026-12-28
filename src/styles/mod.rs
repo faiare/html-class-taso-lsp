@@ -2,6 +2,8 @@
 //!
 //! 索引もサーバーも知らない、いちばん下の層。
 
+mod blocks;
+mod lexer;
 mod reader;
 
 use crate::language::{Host, Syntax};
@@ -22,7 +24,7 @@ pub struct Class {
     pub name: Box<str>,
     /// セレクターの中の、名前の範囲。`.` は含まない。`&-name` なら、その `-name`。
     pub range: TextRange,
-    /// セレクターの始まりから、閉じる `}` まで。
+    /// セレクターの始まりから、閉じる `}` まで。`@at-root .a { … }` と `@scope (.a) { … }` は、`@` から。
     pub rule: TextRange,
 }
 
@@ -49,11 +51,12 @@ pub fn read(source: &str, syntax: Syntax) -> Sheet {
     reader::read(source, syntax)
 }
 
-/// `source` の中の `<style>`。書き方の分からない `lang` のものは含まない。
+/// `source` の中の `<style>`。書き方の分からない `lang` のものと、Vue の `module` のものは含まない。
 #[must_use]
 pub fn blocks(source: &str, host: Host) -> Vec<Block> {
     match host {
-        Host::Html | Host::Vue | Host::Svelte | Host::Astro | Host::Php => reader::blocks(source),
+        Host::Html | Host::Vue | Host::Svelte | Host::Astro => blocks::blocks(source, host),
+        Host::Php => blocks::blocks(&blocks::mask(source), host),
         Host::Script | Host::ScriptWithJsx => Vec::new(),
     }
 }
@@ -61,11 +64,15 @@ pub fn blocks(source: &str, host: Host) -> Vec<Block> {
 /// `source` の中の `<style>` が宣言するクラス。範囲は、`source` の中のもの。
 #[must_use]
 pub fn embedded(source: &str, host: Host) -> Vec<Class> {
-    let blocks = blocks(source, host).into_iter();
+    let source = match host {
+        Host::Php => blocks::mask(source),
+        _ => source.into(),
+    };
+    let blocks = blocks(&source, host).into_iter();
     let classes = blocks.flat_map(|block| {
         let start = block.range.start;
         let shift = move |range: TextRange| TextRange::new(start + range.start, start + range.end);
-        let sheet = read(block.range.of(source), block.syntax);
+        let sheet = read(block.range.of(&source), block.syntax);
         sheet.classes.into_iter().map(move |class| Class {
             name: class.name,
             range: shift(class.range),

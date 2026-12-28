@@ -72,6 +72,7 @@ pub fn follow(index: &Index, changes: &Changes, opened: &Opened) -> Imported {
         changes,
         places: Places::new(index.folders()),
         manifests: Mutex::default(),
+        modules: Mutex::default(),
     };
     walk.run()
 }
@@ -83,6 +84,8 @@ struct Walk<'a> {
     places: Places<'a>,
     /// 読んだ `package.json`。
     manifests: Mutex<HashMap<PathBuf, Option<Arc<Value>>>>,
+    /// ディレクトリから見える `node_modules`。近いものが先。
+    modules: Mutex<HashMap<PathBuf, Arc<[PathBuf]>>>,
 }
 
 impl Walk<'_> {
@@ -269,10 +272,23 @@ impl Walk<'_> {
         if matches!(name, "" | "." | "..") {
             return None;
         }
-        directory.ancestors().find_map(|above| {
-            let root = above.join("node_modules").join(name);
+        self.modules(directory).iter().find_map(|modules| {
+            let root = modules.join(name);
             root.is_dir().then(|| self.inside(&root, inner, syntax))?
         })
+    }
+
+    /// `directory` から見える `node_modules`。見つからない名前ごとに、上のディレクトリのすべてを確かめない。
+    fn modules(&self, directory: &Path) -> Arc<[PathBuf]> {
+        let mut known = self.modules.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(modules) = known.get(directory) {
+            return modules.clone();
+        }
+        let above = directory.ancestors();
+        let modules = above.map(|above| above.join("node_modules"));
+        let modules: Arc<[PathBuf]> = modules.filter(|modules| modules.is_dir()).collect();
+        known.insert(directory.to_owned(), modules.clone());
+        modules
     }
 
     /// パッケージ `root` の中の `inner`。空なら、パッケージの全体を指すもの。

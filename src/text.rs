@@ -55,3 +55,10 @@ impl TextRange {
             .unwrap_or_default()
     }
 }
+/// 見えないか、まわりの見え方を変える文字か。制御文字と、行と段落の区切りと、双方向の制御文字。
+#[must_use]
+pub fn is_hidden(character: char) -> bool {
+    character.is_control()
+        || matches!(character, '\u{61c}' | '\u{200e}' | '\u{200f}')
+        || matches!(character, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}

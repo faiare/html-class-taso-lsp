@@ -36,6 +36,10 @@ oxc_semantic = "=0.165.1"
 oxc_span = "=0.165.1"
 oxc_transformer = "=0.165.1"
 
+# 抽出の子プロセスが、自分の使ったメモリを知るため。Linux では `/proc` から読める。
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.32", default-features = false, features = ["resource"] }
+
 # 試験のクライアントと、LSP の仕様との照合。`taso-lsp-base` と同じ版にする。
 [dev-dependencies]
 taso-lsp-testing = { git = "https://github.com/faiare/taso-lsp-base", tag = "v0.2.0" }

@@ -8,6 +8,7 @@ pub mod hover;
 pub mod index;
 pub mod language;
 pub mod locale;
+pub mod log;
 pub mod page;
 pub mod project;
 pub mod server;

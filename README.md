@@ -56,8 +56,15 @@ uses, or the installed packages change, which requires a client that supports
 `workspace/didChangeWatchedFiles` with dynamic registration. With other clients, saving the entry in
 the editor is enough for changes in the entry itself. If it fails, the previous list stays in use.
 
-Opening a project runs its Tailwind configuration, as building the project does. The code can read
-files, but it has no means to write files, use the network or start other programs.
+Opening a project runs its Tailwind configuration, as building the project does. The code has no means
+to write files, use the network or start other programs. It can read any file that you can read,
+including files outside the workspace, except those under `/proc`, `/sys` and `/dev`. What it reads can
+appear only in the completion list and in the log on standard error.
+
+The configuration runs in a separate process: the server starts its own executable again for each
+entry, one at a time, without your environment variables. The process is stopped after 20 seconds, or
+when it uses more than 1 GB of memory (on macOS and Linux). If it crashes or is stopped, the server
+keeps running, and the entry is tried again when a file it depends on changes.
 
 ## Installation
 

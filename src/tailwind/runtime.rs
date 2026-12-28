@@ -1,19 +1,18 @@
 //! QuickJS で `js/` を動かす。
 //!
 //! JavaScript に渡すのは、ファイルの読み取り・種類・実際の場所と、記録、それに構文の変換だけ。
-//! 設定は何をするか分からないので、時間・メモリ・スタックに上限を付け、別のスレッドで動かす。
+//! メモリとスタックには上限を付ける。それでも、設定は処理系ごと落としたり、いつまでも終わらなかったりできる
+//! ので、`worker.rs` が子プロセスの中で動かす。
 
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::thread;
-use std::time::{Duration, Instant};
 
 use rquickjs::context::EvalOptions;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
@@ -25,12 +24,6 @@ use rquickjs::{
 
 use super::script;
 
-/// 1 度の抽出にかけてよい時間。実測は、遅いものでも 1 秒ほど。
-const TIME: Duration = Duration::from_secs(20);
-/// 処理系の中の関数（`indexOf` など）は、途中で止められない。`TIME` の後、これだけ待って見捨てる。
-const GRACE: Duration = Duration::from_secs(2);
-/// 見捨てたスレッドの数の上限。達したら、どれかが終わるまで抽出しない。
-const MAX_ABANDONED: usize = 2;
 /// JavaScript の使ってよいメモリ。実測は、大きなプラグインを入れても、プロセスの全体で 50 MB ほど。
 const MEMORY: usize = 256 << 20;
 /// JavaScript の使ってよいスタック。`rquickjs` は、16 MB を超える値を、黙って無制限にする。
@@ -39,8 +32,10 @@ const JS_STACK: usize = 16 << 20;
 const STACK: usize = 2 * JS_STACK;
 /// 失敗の理由と、1 つの記録の長さ。
 const MAX_TEXT: usize = 1000;
-/// 1 度の抽出で残す記録の数。
-const MAX_LOGS: usize = 100;
+/// 1 度の抽出で残す記録の、バイト数の合計。
+const MAX_LOGS: usize = 16 << 10;
+/// 変わったら抽出し直すファイルの数。
+const MAX_FILES: usize = 10_000;
 
 /// `js/` の中の、互いに `taso:` を付けて読み込むもの。
 const SCRIPTS: [(&str, &str); 5] = [
@@ -50,8 +45,6 @@ const SCRIPTS: [(&str, &str); 5] = [
     ("taso:modules", include_str!("js/modules.js")),
     ("taso:tailwind", include_str!("js/tailwind.js")),
 ];
-
-static ABANDONED: AtomicUsize = AtomicUsize::new(0);
 
 type Files = Rc<RefCell<BTreeSet<PathBuf>>>;
 
@@ -101,46 +94,17 @@ impl Loader for Load {
     }
 }
 
-/// 入口 `path` での結果の JSON と、読んだファイル。
+/// 入口 `path` での結果の JSON と、読んだファイル。いつまでも終わらないことがある。
 pub fn run(path: &Path) -> Result<(String, Vec<PathBuf>), String> {
-    run_within(path, TIME, GRACE)
-}
-
-fn run_within(
-    path: &Path,
-    time: Duration,
-    grace: Duration,
-) -> Result<(String, Vec<PathBuf>), String> {
-    if ABANDONED.load(Ordering::SeqCst) >= MAX_ABANDONED {
-        return Err("earlier configurations are still running; restart the server".to_owned());
-    }
     let real = path.canonicalize().map_err(|error| error.to_string())?;
     let entry = to_script(&real).ok_or("the path is not valid Unicode")?;
-    // 受け取られるまで、送る側は待つ。
-    let (sender, receiver) = sync_channel(0);
     let run = thread::Builder::new()
         .name("tailwind".into())
         .stack_size(STACK)
-        .spawn(move || {
-            let result = run_here(&entry, time);
-            // 待つのをやめた相手には届かない。その数を戻す。
-            if sender.send(result).is_err() {
-                ABANDONED.fetch_sub(1, Ordering::SeqCst);
-            }
-        })
+        .spawn(move || run_here(&entry))
         .map_err(|error| error.to_string())?;
-    let result = match receiver.recv_timeout(time + grace) {
-        Ok(result) => result,
-        Err(RecvTimeoutError::Timeout) => {
-            ABANDONED.fetch_add(1, Ordering::SeqCst);
-            drop(receiver);
-            return Err(too_long(time));
-        }
-        Err(RecvTimeoutError::Disconnected) => Err("the extraction panicked".to_owned()),
-    };
-    // 処理系の片付けが終わってから返し、次の抽出とメモリを重ねない。
-    run.join().ok();
-    let (written, files) = result?;
+    let result = run.join();
+    let (written, files) = result.map_err(|_| "the extraction panicked")??;
     let mut files: Vec<_> = files
         .iter()
         .map(|file| as_given(file, path, &real))
@@ -151,56 +115,35 @@ fn run_within(
     Ok((written, files))
 }
 
-fn too_long(time: Duration) -> String {
-    format!(
-        "the configuration did not finish within {} seconds",
-        time.as_secs()
-    )
-}
-
-fn run_here(entry: &str, time: Duration) -> Result<(String, BTreeSet<PathBuf>), String> {
+fn run_here(entry: &str) -> Result<(String, BTreeSet<PathBuf>), String> {
     let files = Files::default();
     let runtime = Runtime::new().map_err(|error| error.to_string())?;
     runtime.set_max_stack_size(JS_STACK);
     runtime.set_memory_limit(MEMORY);
-    let end = Instant::now() + time;
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() > end)));
     runtime.set_loader(Find, Load);
     let context = Context::full(&runtime).map_err(|error| error.to_string())?;
     let written = context.with(|ctx| {
-        extract(&ctx, entry, &files, end)
+        extract(&ctx, entry, &files)
             .catch(&ctx)
-            .map_err(|error| explain(&error))
-    });
-    let written = written.map_err(|cause| {
-        if Instant::now() > end {
-            too_long(time)
-        } else {
-            clarify(&cause)
-        }
+            .map_err(|error| clarify(&explain(&error)))
     })?;
     Ok((written, files.take()))
 }
 
-fn extract(ctx: &Ctx, entry: &str, files: &Files, end: Instant) -> rquickjs::Result<String> {
+fn extract(ctx: &Ctx, entry: &str, files: &Files) -> rquickjs::Result<String> {
     ctx.globals().set("__host", host(ctx, entry, files)?)?;
-    let main: Object = finish(&Module::import(ctx, "taso:tailwind")?, end)?;
+    let main: Object = finish(&Module::import(ctx, "taso:tailwind")?)?;
     let run: Function = main.get("default")?;
-    finish(&run.call(())?, end)
+    finish(&run.call(())?)
 }
 
 /// 約束が決まるまで、待っている仕事とタイマーを動かす。
-fn finish<'js, T: FromJs<'js>>(promise: &Promise<'js>, end: Instant) -> rquickjs::Result<T> {
+fn finish<'js, T: FromJs<'js>>(promise: &Promise<'js>) -> rquickjs::Result<T> {
     let ctx = promise.ctx();
     loop {
         if let Some(result) = promise.result() {
             return result;
         }
-        // 1 つずつは短い仕事が、いつまでも続くことがある。
-        if Instant::now() > end {
-            return Err(Exception::throw_message(ctx, "interrupted"));
-        }
-        // 1 度に 1 つだけ動かす手段がないので、`end` を過ぎれば割り込みで止まるのに任せる。
         if let Err(error) = ctx.drain_jobs() {
             let thrown = error.into_value(ctx)?;
             return Err(ctx.throw(thrown));
@@ -232,12 +175,15 @@ const OUT_OF_MEMORY: &str = "out of memory";
 /// 処理系だけの言い方を直し、長すぎるものを切る。
 pub fn clarify(cause: &str) -> String {
     if cause.contains(OUT_OF_MEMORY) {
-        return format!(
-            "the configuration used more than {} MB of memory",
-            MEMORY >> 20
-        );
+        return too_much_memory(MEMORY as u64);
     }
     shorten(cause).into_owned()
+}
+
+/// `limit` バイトを超えたときの文。
+pub fn too_much_memory(limit: u64) -> String {
+    let limit = limit >> 20;
+    format!("the configuration used more than {limit} MB of memory")
 }
 
 /// 初めの [`MAX_TEXT`] 文字。
@@ -254,36 +200,41 @@ fn host<'js>(ctx: &Ctx<'js>, entry: &str, files: &Files) -> rquickjs::Result<Obj
     host.set("entry", entry)?;
     host.set("windows", cfg!(windows))?;
     let seen = files.clone();
+    let own = entry.to_owned();
     let read = move |path: String| {
-        let text = crate::project::read(Path::new(&path))?;
+        let real = readable(&path, &own)?;
+        let text = crate::project::read(&real)?;
         // リンクをたどって読んだ、`node_modules` の外のものも含める。
-        let file = from_script(&path);
-        let real = to_script(&fs::canonicalize(&file).unwrap_or(file));
-        let real = from_script(&real.unwrap_or(path));
         if is_watched(&real) {
-            seen.borrow_mut().insert(real);
+            let real = to_script(&real).unwrap_or(path);
+            note(&seen, from_script(&real));
         }
         Some(text)
     };
     host.set("read", Function::new(ctx.clone(), read)?)?;
     let seen = files.clone();
-    let watch = move |path: String| {
-        seen.borrow_mut().insert(from_script(&path));
-    };
+    let watch = move |path: String| note(&seen, from_script(&path));
     host.set("watch", Function::new(ctx.clone(), watch)?)?;
     // 0: なし、1: ファイル、2: ディレクトリ
-    let stat = |path: String| fs::metadata(path).map_or(0, |found| 1 + i32::from(found.is_dir()));
+    let own = entry.to_owned();
+    let stat = move |path: String| {
+        let found = readable(&path, &own).and_then(|real| fs::metadata(real).ok());
+        found.map_or(0, |found| 1 + i32::from(found.is_dir()))
+    };
     host.set("stat", Function::new(ctx.clone(), stat)?)?;
-    let real = |path: String| {
-        let real = fs::canonicalize(&path).ok();
+    let own = entry.to_owned();
+    let real = move |path: String| {
+        let real = readable(&path, &own);
         real.and_then(|real| to_script(&real)).unwrap_or(path)
     };
     host.set("real", Function::new(ctx.clone(), real)?)?;
     let mut left = MAX_LOGS;
     let log = move |text: String| {
-        if left > 0 {
-            left -= 1;
-            eprintln!("tailwind: {}", shorten(&text));
+        let text = shorten(&text);
+        if let Some(rest) = left.checked_sub(text.len()) {
+            left = rest;
+            // 相手が閉じていれば、書けなくてよい。
+            writeln!(io::stderr(), "{text}").ok();
         }
     };
     host.set(
@@ -295,6 +246,45 @@ fn host<'js>(ctx: &Ctx<'js>, entry: &str, files: &Files) -> rquickjs::Result<Obj
     host.set("evaluate", Function::new(ctx.clone(), evaluate)?)?;
     host.set("importNow", Function::new(ctx.clone(), import_now)?)?;
     Ok(host)
+}
+
+fn note(files: &Files, path: PathBuf) {
+    let mut files = files.borrow_mut();
+    if files.len() < MAX_FILES {
+        files.insert(path);
+    }
+}
+
+/// 装置と、ほかのプロセスの様子の置き場所。`/proc` からは、サーバーの環境変数が読める。
+const SYSTEM: [&str; 3] = ["/dev", "/proc", "/sys"];
+
+/// 入口 `entry` の設定に見せる `path` の、リンクをたどった先。ないものと、見せないものは `None`。
+fn readable(path: &str, entry: &str) -> Option<PathBuf> {
+    // 確かめるだけで、相手につながる。
+    if cfg!(windows) && is_elsewhere(path, entry) {
+        return None;
+    }
+    let real = fs::canonicalize(from_script(path)).ok()?;
+    let is_refused = if cfg!(windows) {
+        is_elsewhere(&to_script(&real)?, entry)
+    } else {
+        SYSTEM.iter().any(|top| real.starts_with(top))
+    };
+    (!is_refused).then_some(real)
+}
+
+/// Windows の `path` が、`entry` のあるのとは違う、ほかの機械の共有か、装置を指すか。
+fn is_elsewhere(path: &str, entry: &str) -> bool {
+    // `//機械/共有/…` の、機械と共有。`//./…` と `//?/…` は、装置か、書かれたままのパス。
+    let share = |path: &str| {
+        let path = path.replace('\\', "/").to_lowercase();
+        let rest = path.strip_prefix("//")?;
+        let mut parts = rest.splitn(3, '/').map(str::to_owned);
+        Some((parts.next(), parts.next()))
+    };
+    let wanted = share(path);
+    // `/??/` は、Windows の中での書き方。
+    path.replace('\\', "/").starts_with("/??/") || wanted.is_some() && wanted != share(entry)
 }
 
 #[allow(clippy::needless_pass_by_value, reason = "rquickjs の引数の形")]
@@ -410,9 +400,9 @@ mod tests {
     }
 
     /// 設定 `config` での失敗の理由。動けば空。
-    fn run_config(name: &str, config: &str, time: Duration) -> String {
+    fn run_config(name: &str, config: &str) -> String {
         let entry = project(name, config);
-        let result = run_within(&entry, time, Duration::from_secs(1));
+        let result = run(&entry);
         fs::remove_dir_all(entry.parent().unwrap()).unwrap();
         match result {
             Ok((written, _)) if written.contains("\"failure\"") => clarify(&written),
@@ -422,31 +412,8 @@ mod tests {
     }
 
     #[test]
-    fn endless_configurations_are_stopped() {
-        let time = Duration::from_secs(1);
-        thread::scope(|scope| {
-            for (at, config) in [
-                "for (;;) {}",
-                "for (;;) try { for (;;) {} } catch {}",
-                "const again = () => { Promise.resolve().then(again); }; again(); await new Promise(() => {});",
-                "setInterval(() => {}); await new Promise(() => {});",
-                "/(a*)*b/.test('a'.repeat(1000));",
-                "module.exports = { get plugins() { for (;;) {} } }; for (;;) {}",
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                scope.spawn(move || {
-                    let cause = run_config(&format!("endless-{at}"), config, time);
-                    assert!(cause.contains("within 1 seconds"), "{config}: {cause}");
-                });
-            }
-        });
-    }
-
-    #[test]
     fn unsettled_promises_are_reported_at_once() {
-        let cause = run_config("unsettled", "await new Promise(() => {});", TIME);
+        let cause = run_config("unsettled", "await new Promise(() => {});");
         assert!(cause.contains("never settles"), "{cause}");
     }
 
@@ -477,7 +444,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let cause = run_config(&format!("limited-{at}"), &config, TIME);
+            let cause = run_config(&format!("limited-{at}"), &config);
             let head: String = config.chars().take(60).collect();
             assert!(!cause.is_empty() && cause.contains(part), "{head}: {cause}");
         }
@@ -502,18 +469,46 @@ mod tests {
             let (open, close) = (open.repeat(20_000), close.repeat(20_000));
             let config = format!("//ts\nexport default {open}{middle}{close};");
             // 動いても、失敗してもよい。落ちなければ、ここに戻る。
-            run_config(&format!("deep-{at}"), &config, TIME);
+            run_config(&format!("deep-{at}"), &config);
         }
+        // 閉じないものが、いちばん多くのスタックを使う。
+        let config = format!("//ts\ntype T={}", "[".repeat(100_000));
+        assert!(!run_config("deep-type", &config).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn system_files_are_not_read() {
+        let config = "const fs = require('fs');
+            const paths = ['/dev/null', '/dev', '/proc/self/environ', '/sys', __dirname + '/link'];
+            const seen = paths.filter(path => fs.existsSync(path) || fs.realpathSync(path) !== path);
+            throw new Error('seen: ' + JSON.stringify(seen));";
+        let entry = project("system", config);
+        std::os::unix::fs::symlink("/dev", entry.with_file_name("link")).unwrap();
+        let (written, _) = run(&entry).unwrap();
+        fs::remove_dir_all(entry.parent().unwrap()).unwrap();
+        assert!(written.contains("seen: []"), "{written}");
     }
 
     #[test]
-    fn a_native_loop_is_abandoned() {
-        // 処理系の中の繰り返しで、割り込みを見ない。
-        let config = "Array.prototype.indexOf.call({ length: 2 ** 53 - 1 }, 1);";
-        let start = Instant::now();
-        let cause = run_config("native", config, Duration::from_secs(1));
-        assert!(cause.contains("within 1 seconds"), "{cause}");
-        assert!(start.elapsed() < Duration::from_secs(10));
+    fn other_machines_are_not_asked_on_windows() {
+        let local = "C:/a/tailwind.config.js";
+        let shared = "//Server/Share/a/tailwind.config.js";
+        for (path, entry, expected) in [
+            ("C:/b.js", local, false),
+            ("/b.js", local, false),
+            ("//server/share/b.js", local, true),
+            (r"\\server\share\b.js", local, true),
+            (r"/\server/share", local, true),
+            ("//./pipe/x", local, true),
+            ("//?/UNC/server/share", local, true),
+            ("/??/UNC/server/share", local, true),
+            ("//server/share/b.js", shared, false),
+            ("//server/other/b.js", shared, true),
+            ("//other/share/b.js", shared, true),
+        ] {
+            assert_eq!(is_elsewhere(path, entry), expected, "{path} {entry}");
+        }
     }
 
     #[test]

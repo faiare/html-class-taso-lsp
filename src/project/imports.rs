@@ -5,16 +5,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rayon::prelude::*;
 use serde_json::Value;
 
-use super::{Changes, Opened, only_imports, read, sheet, syntax};
+use super::{Changes, Opened, only_imports, read, read_within, sheet, syntax};
 use crate::folders::Folders;
 use crate::index::{External, Imported, Index, Link, Summary, is_module};
 use crate::language::Syntax;
+use crate::log;
 
 /// 作業フォルダーの一覧にないファイルを読む、数と大きさの合計の上限。
 const MAX_FILES: usize = 2000;
@@ -23,6 +25,9 @@ const MAX_TOTAL: u64 = 64 << 20;
 const MAX_IMPORTS: usize = 20_000;
 /// 書かれたパスの長さの上限。
 const MAX_TARGET: usize = 1024;
+/// 読む `package.json` の、1 つの大きさと、合計の上限。読んだものは、この何倍ものメモリを使う。
+const MAX_MANIFEST: u64 = 1 << 20;
+const MAX_MANIFESTS: usize = 8 << 20;
 /// `package.json` の `exports` の、条件の入れ子の上限。
 const MAX_DEPTH: usize = 8;
 
@@ -72,6 +77,7 @@ pub fn follow(index: &Index, changes: &Changes, opened: &Opened) -> Imported {
         changes,
         places: Places::new(index.folders()),
         manifests: Mutex::default(),
+        manifests_size: AtomicUsize::new(0),
         modules: Mutex::default(),
         found: Mutex::default(),
     };
@@ -85,6 +91,8 @@ struct Walk<'a> {
     places: Places<'a>,
     /// 読んだ `package.json`。
     manifests: Mutex<HashMap<PathBuf, Option<Arc<Value>>>>,
+    /// その長さの合計。
+    manifests_size: AtomicUsize,
     /// ディレクトリから見える `node_modules`。近いものが先。
     modules: Mutex<HashMap<PathBuf, Arc<[PathBuf]>>>,
     /// 探し終えたもの。同じものは、何度書かれていても、1 度だけ探す。
@@ -112,7 +120,8 @@ impl Walk<'_> {
                 imports += targets.len();
                 asked.extend(targets.into_iter().map(|(target, uses)| (at, target, uses)));
                 if imports > MAX_IMPORTS {
-                    eprintln!("too many imports: following only the first {MAX_IMPORTS}");
+                    let text = format!("too many imports: following only the first {MAX_IMPORTS}");
+                    log::write(&text);
                     break;
                 }
             }
@@ -144,7 +153,8 @@ impl Walk<'_> {
                 }
                 let size = fs::metadata(&found).map_or(0, |file| file.len());
                 if seen.len() > MAX_FILES || total + size > MAX_TOTAL {
-                    eprintln!("too many imported files: skipped {}", found.display());
+                    let found = found.display();
+                    log::write(&format!("too many imported files: skipped {found}"));
                     continue;
                 }
                 total += size;
@@ -263,10 +273,12 @@ impl Walk<'_> {
         drop(known);
         let path = match package {
             Some(package) => self.package(directory, package, syntax),
-            None => file(&directory.join(target), syntax).or_else(|| {
-                let is_relative = target.starts_with('.');
-                (!is_relative).then(|| self.package(directory, target, syntax))?
-            }),
+            None => below(directory, target)
+                .and_then(|path| file(&path, syntax))
+                .or_else(|| {
+                    let is_relative = target.starts_with('.');
+                    (!is_relative).then(|| self.package(directory, target, syntax))?
+                }),
         };
         let path = path.and_then(|path| self.named(&path));
         let mut known = found.lock().unwrap_or_else(PoisonError::into_inner);
@@ -287,7 +299,7 @@ impl Walk<'_> {
             return None;
         }
         self.modules(directory).iter().find_map(|modules| {
-            let root = modules.join(name);
+            let root = below(modules, name)?;
             root.is_dir().then(|| self.inside(&root, inner, syntax))?
         })
     }
@@ -313,7 +325,7 @@ impl Walk<'_> {
             Syntax::Less => &["less", "style", "default"],
         };
         let existing = |target: &str| {
-            let path = root.join(target.strip_prefix("./").unwrap_or(target));
+            let path = below(root, target.strip_prefix("./").unwrap_or(target))?;
             // `main` や `default` は、ふつうは JavaScript。
             (super::syntax(&path).is_some() && path.is_file()).then_some(path)
         };
@@ -340,7 +352,7 @@ impl Walk<'_> {
         }
         let found = targets.iter().find_map(|target| existing(target));
         // ビルドの道具の多くは、`exports` に書かれていないファイルも読む。
-        found.or_else(|| file(&root.join(inner), syntax))
+        found.or_else(|| file(&below(root, inner)?, syntax))
     }
 
     fn manifest(&self, root: &Path) -> Option<Arc<Value>> {
@@ -351,7 +363,14 @@ impl Walk<'_> {
         if let Some(manifest) = known(&self.manifests) {
             return manifest;
         }
-        let source = read(&root.join("package.json"));
+        let path = root.join("package.json");
+        let is_full = self.manifests_size.load(Ordering::Relaxed) >= MAX_MANIFESTS;
+        let source = (!is_full)
+            .then(|| read_within(&path, MAX_MANIFEST))
+            .flatten();
+        let length = source.as_ref().map_or(0, String::len);
+        // 並んで読んでいるスレッドの数だけ、上限を超えることがある。
+        self.manifests_size.fetch_add(length, Ordering::Relaxed);
         let manifest = source.and_then(|source| serde_json::from_str(&source).ok());
         let manifest: Option<Arc<Value>> = manifest.map(Arc::new);
         let mut manifests = self
@@ -361,6 +380,13 @@ impl Walk<'_> {
         manifests.insert(root.to_owned(), manifest.clone());
         manifest
     }
+}
+
+/// `directory` から見た `target`。`/` や、Windows の `\\機械\共有` で始まるものは、`directory` に関わらないので `None`。
+fn below(directory: &Path, target: &str) -> Option<PathBuf> {
+    let first = Path::new(target).components().next();
+    let is_elsewhere = matches!(first, Some(Component::Prefix(_) | Component::RootDir));
+    (!is_elsewhere).then(|| directory.join(target))
 }
 
 /// 読み込むものと、それが今の内容と保存した内容に書かれているか。

@@ -1,8 +1,9 @@
 // 本物の Tailwind から、Node.js で取り出した一覧と、このサーバーの抽出した一覧を比べる。
 //
 // 使い方: node tools/oracle/tailwind/compare.mjs [ディレクトリ]...
+// サーバーと同じように、子プロセスの中で抽出する。
 // 先に、各ディレクトリで `npm ci --ignore-scripts --legacy-peer-deps` を、直下で
-// `cargo build --release --example extract` を済ませておく。
+// `cargo build --release --bins --examples` を済ませておく。
 
 import { execFile } from 'node:child_process';
 import { readdirSync } from 'node:fs';
@@ -11,7 +12,9 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const extract = resolve(here, '../../../target/release/examples/extract');
+const release = resolve(here, '../../../target/release');
+const extract = join(release, 'examples/extract');
+const server = `--server=${join(release, 'html-class-taso-lsp')}`;
 const run = promisify(execFile);
 const options = { maxBuffer: 1 << 28 };
 
@@ -42,7 +45,7 @@ async function check(entry) {
   const isUnused = basename(entry).startsWith('tailwind.config.') && /^(?:4\.|plugins-4)/.test(relative(here, entry));
   try {
     const [found, reference] = await Promise.all([
-      run(extract, ['--json', entry], options),
+      run(extract, ['--json', server, entry], options),
       isUnused ? undefined : run(process.execPath, [join(here, 'reference.cjs'), entry], options),
     ]);
     if (isUnused) return 'extracted from a configuration that is not an entry';

@@ -13,20 +13,18 @@ use oxc_transformer::{TransformOptions, Transformer};
 
 /// oxc の再帰の深さには上限がなく、スタックがあふれると、プロセスごと落ちる。入れ子は長さより深くは
 /// ならないので、長さに比べて十分なスタックで動かす。使わない分は、メモリを取らない。
-/// いちばん使う入れ子（`[[…]]` など）の実測は、1 バイトあたり 512 バイトに満たない。
+/// いちばん使う入れ子（閉じない `type T=[[…`）の実測は、1 バイトあたり 1,600 バイトに満たない。
 const STACK_PER_BYTE: usize = 2 << 10;
 const MIN_STACK: usize = 1 << 20;
-const MAX_STACK: usize = 4 << 30;
+/// 使い切るほど深い入れ子は、書かれたプログラムにはない。あふれても、落ちるのは子プロセスだけ。
+const MAX_STACK: usize = 512 << 20;
 
 fn on_deep_stack<T: Send>(
     path: &str,
     source: &str,
     work: impl FnOnce() -> T + Send,
 ) -> Result<T, String> {
-    let stack = MIN_STACK + source.len() * STACK_PER_BYTE;
-    if stack > MAX_STACK {
-        return Err(format!("{path}: too large to convert"));
-    }
+    let stack = MAX_STACK.min(MIN_STACK + source.len() * STACK_PER_BYTE);
     thread::scope(|scope| {
         let run = thread::Builder::new()
             .name("oxc".into())
@@ -133,8 +131,22 @@ mod tests {
     }
 
     #[test]
-    fn huge_files_are_refused() {
-        let error = strip("a.ts", &" ".repeat(MAX_STACK / STACK_PER_BYTE)).unwrap_err();
-        assert_eq!(error, "a.ts: too large to convert");
+    fn enums_are_the_same_as_typescript_makes_them() {
+        let source = "enum E { A = 1 << 2, B, C = A | B, D = 'x', F = D, G = `${D}y` }";
+        let code = strip("a.ts", source).unwrap();
+        assert!(code.contains(r#"E["B"] = 5"#), "{code}");
+        // 文字列の項目には、値から名前を引くものがない。
+        assert!(code.contains("\nE[\"F\"] = \"x\";"), "{code}");
+        assert!(code.contains("\nE[\"G\"] = \"xy\";"), "{code}");
+    }
+
+    #[test]
+    fn large_files_are_converted() {
+        let line = "export const a: number = 1;\n";
+        let source = line.repeat(1 + MAX_STACK / STACK_PER_BYTE / line.len());
+        // 同じ名前なので誤りになるが、終わりまで読む。
+        let error = strip("a.ts", &source).unwrap_err();
+        assert!(error.starts_with("a.ts:"), "{error}");
+        assert!(imports("a.js", &"f();\n".repeat(source.len() / 5)).is_ok());
     }
 }

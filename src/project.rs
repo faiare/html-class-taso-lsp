@@ -20,7 +20,7 @@ use crate::language::{Language, Syntax};
 use crate::page::Page;
 use crate::styles::{self, Sheet};
 use crate::tailwind::{self, Catalog, Failure};
-use imports::Places;
+use imports::targets;
 
 /// 読むファイルの大きさの上限。
 const MAX_SIZE: u64 = 16 << 20;
@@ -67,11 +67,7 @@ pub struct Update {
 impl Update {
     /// `index` に入れる。変わったかもしれなければ真。
     pub fn apply(self, index: &mut Index) -> bool {
-        let is_changed = index.apply(self.files) || self.imported.is_some();
-        if let Some(imported) = self.imported {
-            index.set_imported(imported);
-        }
-        is_changed
+        index.apply(self.files, self.imported)
     }
 }
 
@@ -126,6 +122,14 @@ fn sheet(source: &str, syntax: Syntax) -> Sheet {
     catch_unwind(AssertUnwindSafe(|| styles::read(source, syntax))).unwrap_or_default()
 }
 
+/// `sheet` の読み込むものだけ。
+fn only_imports(sheet: &Sheet) -> Sheet {
+    Sheet {
+        imports: sheet.imports.clone(),
+        ..Sheet::default()
+    }
+}
+
 /// ディスクのファイルの要約。読めないものと、索引に入れないものは `None`。
 fn stored(path: &Path) -> Option<Summary> {
     let sheet = match syntax(path) {
@@ -133,8 +137,8 @@ fn stored(path: &Path) -> Option<Summary> {
         None if tailwind::is_config(path) && path.is_file() => Sheet::default(),
         None => return None,
     };
-    let is_entry = tailwind::is_entry(path, &sheet);
-    Some(Summary { sheet, is_entry })
+    let stored = None;
+    Some(Summary { sheet, stored })
 }
 
 /// 作業フォルダーの索引を作る。
@@ -188,11 +192,13 @@ pub fn reload(index: &Index, changes: &Changes, opened: &Opened) -> Update {
             None => stored(&path)?,
             Some((page, syntax)) => Summary {
                 sheet: sheet(&page.source, syntax),
-                is_entry: if is_stored(&path) {
-                    stored(&path).is_some_and(|summary| summary.is_entry)
+                stored: Some(if is_stored(&path) {
+                    let summary = stored(&path);
+                    summary.map_or_else(Sheet::default, |summary| only_imports(&summary.sheet))
                 } else {
-                    index.file(&path).is_some_and(|known| known.is_entry)
-                },
+                    let known = index.file(&path).map(Summary::stored);
+                    known.map_or_else(Sheet::default, only_imports)
+                }),
             },
         };
         Some((path, Some(Arc::new(summary))))
@@ -207,7 +213,7 @@ pub fn reload(index: &Index, changes: &Changes, opened: &Opened) -> Update {
 
     let imported = is_import_affected(index, changes, &files).then(|| {
         let mut index = index.clone();
-        index.apply(files.iter().cloned());
+        index.apply(files.iter().cloned(), None);
         imports::follow(&index, changes, opened)
     });
     Update { files, imported }
@@ -219,12 +225,6 @@ fn is_import_affected(
     changes: &Changes,
     files: &[(PathBuf, Option<Arc<Summary>>)],
 ) -> bool {
-    fn targets(summary: Option<&Summary>) -> impl Iterator<Item = &str> {
-        let imports = summary
-            .into_iter()
-            .flat_map(|summary| &summary.sheet.imports);
-        imports.map(|import| &*import.target)
-    }
     let has_missing = index.imported().has_missing;
     changes.edited.iter().any(|path| index.imports(path))
         || changes.stored.iter().any(|path| {
@@ -237,7 +237,7 @@ fn is_import_affected(
         || files.iter().any(|(path, summary)| {
             let known = index.file(path);
             // なくなったファイルを、ほかの作業フォルダーから読み込んでいるかもしれない。
-            summary.is_none() || !targets(known).eq(targets(summary.as_deref()))
+            summary.is_none() || known.map(targets) != summary.as_deref().map(targets)
         })
 }
 
@@ -283,15 +283,10 @@ pub struct Extracted {
 
 /// 入口 `path` の Tailwind を動かす。時間がかかるので、裏のスレッドで呼ぶ。
 #[must_use]
-pub fn extract(path: &Path, folders: &Folders) -> Extracted {
+pub fn extract(path: &Path) -> Extracted {
     let result = tailwind::extract(path);
     let files = match &result {
-        Ok(catalog) => {
-            // 一覧にあるのは、リンクをたどった先のパス。知らされるのは、作業フォルダーの中のパス。
-            let places = Places::new(folders);
-            let files = catalog.files.iter();
-            files.map(|file| places.name(file)).collect()
-        }
+        Ok(catalog) => catalog.files.clone(),
         Err(_) => mentions::causes(path),
     };
     Extracted { result, files }

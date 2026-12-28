@@ -11,15 +11,25 @@ use std::time::SystemTime;
 
 use crate::folders::Folders;
 use crate::styles::{Class, Sheet};
-use crate::tailwind::Catalog;
+use crate::tailwind::{self, Catalog, is_config};
 
 /// 1 つのファイルの要約。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     /// Tailwind の設定ファイルなら空。
     pub sheet: Sheet,
-    /// Tailwind の入口か。抽出はディスクの内容で行うので、開いている文書でも、保存した内容で決める。
-    pub is_entry: bool,
+    /// 開いている文書の、保存した内容の `imports`。`classes` は空。開いていなければ `None` で、`sheet` と同じ。
+    ///
+    /// Tailwind の抽出はディスクの内容で行うので、入口はこちらで決める。
+    pub stored: Option<Sheet>,
+}
+
+impl Summary {
+    /// 保存した内容。`imports` だけを使う。
+    #[must_use]
+    pub fn stored(&self) -> &Sheet {
+        self.stored.as_ref().unwrap_or(&self.sheet)
+    }
 }
 
 /// 変わらない写しを、安く作れる。
@@ -38,8 +48,20 @@ pub struct Imported {
     pub files: BTreeMap<Arc<Path>, External>,
     /// 作業フォルダーごとの、その中のスタイルシートからたどれるファイル。ほかの作業フォルダーのものもある。
     pub reached: BTreeMap<PathBuf, BTreeSet<Arc<Path>>>,
+    /// ファイルごとの、書かれたものと、その指す先。
+    pub links: BTreeMap<Arc<Path>, BTreeMap<Box<str>, Link>>,
     /// 見つからなかったものがあるか。後から作られることがある。
     pub has_missing: bool,
+}
+
+/// 1 つの `@import` などの指す先。
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub path: Arc<Path>,
+    /// 今の内容に書かれているか。
+    pub is_current: bool,
+    /// 保存した内容に書かれているか。
+    pub is_stored: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -84,7 +106,10 @@ impl Index {
     }
 
     pub fn set_folders(&mut self, folders: Folders) {
-        self.folders = folders;
+        if self.folders != folders {
+            self.folders = folders;
+            self.find_entries();
+        }
     }
 
     /// 作業フォルダーのファイル。
@@ -114,29 +139,35 @@ impl Index {
         below(&self.imported.files, path).next().is_some()
     }
 
-    /// 読んだファイルを入れ、なくなったもの（`None`）を除く。変わったかを返す。
+    /// 読んだファイルを入れ、なくなったもの（`None`）を除く。`imported` は、変わりうるときだけ渡す。
+    /// 変わったかを返す。
     pub fn apply(
         &mut self,
         files: impl IntoIterator<Item = (PathBuf, Option<Arc<Summary>>)>,
+        imported: Option<Imported>,
     ) -> bool {
-        let mut is_changed = false;
+        // 入口は全体を見ないと決まらないが、何も読み込まないスタイルシートには関わらない。クラスを書き換える
+        // たびに、決め直さない。
+        let mut is_changed = imported.is_some();
+        let mut are_entries_changed = is_changed;
         for (path, summary) in files {
-            let Some(summary) = summary else {
-                self.entries.remove(&*path);
-                is_changed |= self.files.remove(&*path).is_some();
-                continue;
-            };
-            if self.file(&path) == Some(&*summary) {
+            let known = self.file(&path);
+            if known == summary.as_deref() {
                 continue;
             }
             is_changed = true;
-            let path: Arc<Path> = path.into();
-            if !summary.is_entry {
-                self.entries.remove(&path);
-            } else if !self.entries.contains_key(&path) {
-                self.entries.insert(path.clone(), Entry::new());
-            }
-            self.files.insert(path, summary);
+            are_entries_changed |= known.is_some() != summary.is_some() && is_config(&path)
+                || !stored_targets(known).eq(stored_targets(summary.as_deref()));
+            match summary {
+                Some(summary) => self.files.insert(path.into(), summary),
+                None => self.files.remove(&*path),
+            };
+        }
+        if let Some(imported) = imported {
+            self.imported = imported.into();
+        }
+        if are_entries_changed {
+            self.find_entries();
         }
         is_changed
     }
@@ -146,8 +177,63 @@ impl Index {
         &self.imported
     }
 
-    pub fn set_imported(&mut self, imported: Imported) {
-        self.imported = imported.into();
+    /// 入口の増減を、`entries` に写す。
+    ///
+    /// 作業フォルダーごとに決める。ほかのフォルダーから読み込まれていても、入口はフォルダーの中だけで使う。
+    fn find_entries(&mut self) {
+        let mut found = BTreeSet::new();
+        for folder in self.folders.iter() {
+            let own = self.files.iter();
+            let own = own.filter(|(path, summary)| {
+                (is_config(path) || !summary.stored().imports.is_empty())
+                    && self.folder(path) == Some(folder)
+            });
+            let own: BTreeMap<&Path, &Sheet> = own
+                .map(|(path, summary)| (&**path, summary.stored()))
+                .collect();
+            // 依存パッケージやほかのフォルダーのスタイルシートを通して、Tailwind を読み込むこともある。
+            let reached = self.stored_from(own.keys().copied());
+            let reached = reached.into_iter().filter(|path| !own.contains_key(path));
+            let reached = reached.filter_map(|path| Some((path, self.summary(path)?.stored())));
+            let files = own.iter().map(|(path, sheet)| (*path, *sheet));
+            let entries = tailwind::entries(files.chain(reached), |path, import| {
+                let link = self.imported.links.get(path)?.get(&import.target)?;
+                link.is_stored.then_some(&*link.path)
+            });
+            let entries = entries.into_iter().filter(|path| own.contains_key(path));
+            found
+                .extend(entries.filter_map(|path| Some(self.files.get_key_value(path)?.0.clone())));
+        }
+        let mut before = std::mem::take(&mut self.entries);
+        let entries = found.into_iter().map(|path| {
+            let entry = before.remove(&path).unwrap_or_else(Entry::new);
+            (path, entry)
+        });
+        self.entries = entries.collect();
+    }
+
+    /// `starts` と、その保存した内容からたどれるファイル。
+    fn stored_from<'a>(&'a self, starts: impl Iterator<Item = &'a Path>) -> BTreeSet<&'a Path> {
+        let mut left: Vec<&Path> = starts.collect();
+        let mut found: BTreeSet<&Path> = left.iter().copied().collect();
+        while let Some(path) = left.pop() {
+            for link in self.links(path).filter(|link| link.is_stored) {
+                if found.insert(&link.path) {
+                    left.push(&link.path);
+                }
+            }
+        }
+        found
+    }
+
+    fn links(&self, path: &Path) -> impl Iterator<Item = &Link> {
+        let links = self.imported.links.get(path).into_iter();
+        links.flat_map(BTreeMap::values)
+    }
+
+    fn summary(&self, path: &Path) -> Option<&Summary> {
+        let external = || Some(&*self.imported.files.get(path)?.summary);
+        self.file(path).or_else(external)
     }
 
     /// Tailwind の入口。
@@ -160,9 +246,19 @@ impl Index {
     /// ものを、抽出し直すものにする。それまでは、前の一覧を使う。1 つでもあったかを返す。
     pub fn expire(&mut self, changed: &HashSet<&Path>, installed: &[&Path]) -> bool {
         let is_changed = |path: &Path| path.ancestors().any(|above| changed.contains(above));
+        // 抽出の使ったファイルには、依存パッケージの中のスタイルシートが含まれない。
+        let mut through: BTreeSet<Arc<Path>> = BTreeSet::new();
+        if changed.iter().any(|path| self.imports(path)) {
+            let entries = self.entries.keys().filter(|entry| {
+                let reached = self.stored_from([&***entry].into_iter());
+                reached.into_iter().any(is_changed)
+            });
+            through.extend(entries.cloned());
+        }
         let mut is_found = false;
         for (path, entry) in &mut self.entries {
             let is_outdated = is_changed(path)
+                || through.contains(path)
                 || entry.files.iter().any(|file| is_changed(file))
                 || installed.iter().any(|above| path.starts_with(above));
             entry.is_pending |= is_outdated;
@@ -307,6 +403,13 @@ fn shared(one: &Path, other: &Path) -> usize {
     }
     let pairs = above(one).zip(above(other));
     pairs.take_while(|(one, other)| one == other).count()
+}
+
+fn stored_targets(summary: Option<&Summary>) -> impl Iterator<Item = &str> {
+    let imports = summary
+        .into_iter()
+        .flat_map(|summary| &summary.stored().imports);
+    imports.map(|import| &*import.target)
 }
 
 /// `a.module.css` など。`class` に名前を直に書かない。

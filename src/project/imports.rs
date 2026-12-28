@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rayon::prelude::*;
 use serde_json::Value;
 
-use super::{Changes, Opened, read, sheet, syntax};
+use super::{Changes, Opened, only_imports, read, sheet, syntax};
 use crate::folders::Folders;
-use crate::index::{External, Imported, Index, Summary, is_module};
+use crate::index::{External, Imported, Index, Link, Summary, is_module};
 use crate::language::Syntax;
 
 /// 作業フォルダーの一覧にないファイルを読む、数と大きさの合計の上限。
@@ -27,13 +27,13 @@ const MAX_TARGET: usize = 1024;
 const MAX_DEPTH: usize = 8;
 
 /// 同じファイルを指すパスを、1 つに揃える。
-pub struct Places<'a> {
+struct Places<'a> {
     /// 作業フォルダーの、リンクをたどった先。
     real: Vec<(PathBuf, &'a Path)>,
 }
 
 impl<'a> Places<'a> {
-    pub fn new(folders: &'a Folders) -> Self {
+    fn new(folders: &'a Folders) -> Self {
         let real = folders.iter();
         let real = real.filter_map(|folder| Some((real_path(folder)?, folder)));
         let mut real: Vec<_> = real.collect();
@@ -43,7 +43,7 @@ impl<'a> Places<'a> {
     }
 
     /// リンクをたどった先のパス `real` の、作業フォルダーから見た名前。どの中でもなければ、そのまま。
-    pub fn name(&self, real: &Path) -> PathBuf {
+    fn name(&self, real: &Path) -> PathBuf {
         let real = without_prefix(real.to_owned());
         let mut folders = self.real.iter();
         let found = folders.find_map(|(at, folder)| Some(folder.join(real.strip_prefix(at).ok()?)));
@@ -94,23 +94,17 @@ impl Walk<'_> {
         let files = self.index.files();
         let sheets = files.filter(|(path, _)| !is_module(path));
         let mut next: Vec<(Arc<Path>, Arc<Summary>)> = sheets
-            .filter(|(_, summary)| !summary.sheet.imports.is_empty())
+            .filter(|(_, summary)| !targets(summary).is_empty())
             .map(|(path, summary)| (path.clone(), summary.clone()))
             .collect();
-        let mut links: HashMap<Arc<Path>, Vec<Arc<Path>>> = HashMap::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
         let (mut imports, mut total) = (0, 0);
         while !next.is_empty() {
             let mut asked = Vec::new();
             for (at, (_, summary)) in next.iter().enumerate() {
-                let targets: HashSet<&str> = summary
-                    .sheet
-                    .imports
-                    .iter()
-                    .map(|import| &*import.target)
-                    .collect();
+                let targets = targets(summary);
                 imports += targets.len();
-                asked.extend(targets.into_iter().map(|target| (at, target)));
+                asked.extend(targets.into_iter().map(|(target, uses)| (at, target, uses)));
                 if imports > MAX_IMPORTS {
                     eprintln!("too many imports: following only the first {MAX_IMPORTS}");
                     break;
@@ -118,22 +112,26 @@ impl Walk<'_> {
             }
             let answers: Vec<_> = asked
                 .par_iter()
-                .filter_map(|&(at, target)| {
+                .filter_map(|&(at, target, uses)| {
                     let importer = &next[at].0;
                     let found = self.resolve(importer, target)?;
-                    Some((importer.clone(), found.map(|found| self.named(&found))))
+                    let found = found.and_then(|found| self.named(&found));
+                    Some((importer.clone(), target, uses, found))
                 })
                 .collect();
             let mut targets = Vec::new();
-            for (importer, found) in answers {
-                let Some(found) = found.flatten() else {
+            for (importer, target, (is_current, is_stored), found) in answers {
+                let Some(found) = found else {
                     imported.has_missing = true;
                     continue;
                 };
-                links
-                    .entry(importer)
-                    .or_default()
-                    .push(found.as_path().into());
+                let link = Link {
+                    path: found.as_path().into(),
+                    is_current,
+                    is_stored,
+                };
+                let links = imported.links.entry(importer).or_default();
+                links.insert(target.into(), link);
                 // 作業フォルダーのファイルは、初めからすべてたどっている。
                 let is_known = self.index.file(&found).is_some() || is_module(&found);
                 if is_known || !seen.insert(found.clone()) {
@@ -160,14 +158,14 @@ impl Walk<'_> {
                 break;
             }
         }
-        imported.reached = self.reached(&links);
+        imported.reached = self.reached(&imported.links);
         imported
     }
 
     /// 作業フォルダーごとの、たどれるファイル。
     fn reached(
         &self,
-        links: &HashMap<Arc<Path>, Vec<Arc<Path>>>,
+        links: &BTreeMap<Arc<Path>, BTreeMap<Box<str>, Link>>,
     ) -> BTreeMap<PathBuf, BTreeSet<Arc<Path>>> {
         let folders = self.index.folders();
         let mut reached = BTreeMap::new();
@@ -179,7 +177,8 @@ impl Walk<'_> {
             let own = links.keys().filter(|path| is_own(path));
             let mut left: Vec<&Arc<Path>> = own.collect();
             while let Some(path) = left.pop() {
-                for target in links.get(path).into_iter().flatten() {
+                let links = links.get(path).into_iter().flat_map(BTreeMap::values);
+                for target in links.filter(|link| link.is_current).map(|link| &link.path) {
                     let is_new = !is_own(target) && !is_module(target);
                     if is_new && found.insert(target.clone()) {
                         left.push(target);
@@ -201,10 +200,10 @@ impl Walk<'_> {
     fn read(&self, path: &Path) -> Option<External> {
         let syntax = syntax(path)?;
         if let Some(page) = self.opened.get(path) {
-            let sheet = sheet(&page.source, syntax);
+            let stored = read(path).map(|source| only_imports(&sheet(&source, syntax)));
             let summary = Summary {
-                sheet,
-                is_entry: false,
+                sheet: sheet(&page.source, syntax),
+                stored: Some(stored.unwrap_or_default()),
             };
             return Some(External {
                 summary: summary.into(),
@@ -222,7 +221,7 @@ impl Walk<'_> {
         }
         let summary = Summary {
             sheet: sheet(&read(path)?, syntax),
-            is_entry: false,
+            stored: None,
         };
         Some(External {
             summary: summary.into(),
@@ -347,6 +346,18 @@ impl Walk<'_> {
         manifests.insert(root.to_owned(), manifest.clone());
         manifest
     }
+}
+
+/// 読み込むものと、それが今の内容と保存した内容に書かれているか。
+pub fn targets(summary: &Summary) -> BTreeMap<&str, (bool, bool)> {
+    let mut targets: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+    for import in &summary.sheet.imports {
+        targets.entry(&import.target).or_default().0 = true;
+    }
+    for import in &summary.stored().imports {
+        targets.entry(&import.target).or_default().1 = true;
+    }
+    targets
 }
 
 /// 省ける拡張子。

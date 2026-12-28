@@ -1,0 +1,20 @@
+{
+  "private": true,
+  "dependencies": {
+    "@egoist/tailwindcss-icons": "1.9.2",
+    "@headlessui/tailwindcss": "0.2.2",
+    "@iconify-json/heroicons": "1.2.3",
+    "@nextui-org/theme": "2.4.5",
+    "@tailwindcss/aspect-ratio": "0.4.2",
+    "@tailwindcss/container-queries": "0.1.1",
+    "@tailwindcss/forms": "0.5.11",
+    "@tailwindcss/typography": "0.5.20",
+    "daisyui": "4.12.24",
+    "flowbite": "2.5.2",
+    "preline": "2.7.0",
+    "tailwind-scrollbar": "3.1.0",
+    "tailwindcss": "3.4.19",
+    "tailwindcss-animate": "1.0.7",
+    "tailwindcss-radix": "3.0.5"
+  }
+}

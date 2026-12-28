@@ -158,6 +158,103 @@ fn unpaired_surrogates_do_not_lose_an_edit() {
     client.finish();
 }
 
+/// ほかの言語に埋め込まれたクラス名を、書かれた所の決まりで読み書きする。
+#[test]
+fn every_host_language_is_completed_and_followed() {
+    let css = ".card { &-title { a: b } }\n.it\\'s-\\&-\\$x { a: b }\n";
+    let root = project("hosts", &[("a.scss", css)]);
+    let mut client = Client::open(&root, &json!({}));
+    for (name, language, source, written) in [
+        ("a.html", "html", "<p class=\"$\">", "it&#39;s-&#38;-$x"),
+        ("b.html", "html", "<p class=$>", "it&#39;s-&#38;-$x"),
+        (
+            "a.vue",
+            "vue",
+            "<template><p :class=\"['$']\"/></template>",
+            "it\\&#39;s-&#38;-$x",
+        ),
+        (
+            "b.vue",
+            "vue",
+            "<template><p :class=\"{ '$': on }\"/></template>",
+            "it\\&#39;s-&#38;-$x",
+        ),
+        ("a.svelte", "svelte", "<p class={['$']}>", "it\\'s-&-$x"),
+        ("a.astro", "astro", "<p class:list={['$']}/>", "it\\'s-&-$x"),
+        (
+            "a.tsx",
+            "typescriptreact",
+            "<p className={on ? '$' : ''}/>;",
+            "it\\'s-&-$x",
+        ),
+        (
+            "b.tsx",
+            "typescriptreact",
+            "<p className=\"$\"/>;",
+            "it&#39;s-&#38;-$x",
+        ),
+        (
+            "a.ts",
+            "typescript",
+            "cva('', { variants: { size: { sm: '$' } } });",
+            "it\\'s-&-$x",
+        ),
+        (
+            "b.ts",
+            "typescript",
+            "twMerge('a', on && '$');",
+            "it\\'s-&-$x",
+        ),
+        (
+            "a.blade.php",
+            "blade",
+            "<p @class(['$' => $on])>",
+            "it\\'s-&-$x",
+        ),
+        (
+            "a.php",
+            "php",
+            "<p class=\"<?= $on ? '' : '' ?> $\">",
+            "it&#39;s-&#38;-$x",
+        ),
+    ] {
+        let path = root.join(name);
+        // カーソルは、最後の、引用符か空白か `=` の後ろの `$`。
+        let at_mark = source.rfind('$').unwrap();
+        let mark = ["'$'", "\"$\"", "=$>", " $\""]
+            .iter()
+            .find_map(|part| source.find(part));
+        let mark = mark.map_or(at_mark, |at| at + 1);
+        let (before, after) = (&source[..mark], &source[mark + 1..]);
+        client.did_open_as(language, &path, &format!("{before}{after}"));
+        let column = before.encode_utf16().count();
+        let found = client.request("textDocument/completion", &at(&path, 0, column));
+        let items = found["items"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{name}: {found}"));
+        let texts: Vec<_> = items
+            .iter()
+            .map(|item| &item["textEdit"]["newText"])
+            .collect();
+        assert_eq!(texts, ["card", "card-title", written], "{name}");
+        // 書いたものは、同じクラスに読み戻せる。
+        for (text, line) in [("card-title", 0), (written, 1)] {
+            client.did_change(&path, &json!([{"text": format!("{before}{text}{after}")}]));
+            let place = (0, column + 2);
+            assert_eq!(
+                client.defined(&path, place),
+                [("a.scss".to_owned(), line)],
+                "{name}"
+            );
+        }
+        assert!(
+            client.hover(&path, (0, column + 2)).contains("a: b"),
+            "{name}"
+        );
+    }
+    client.finish();
+}
+
 #[test]
 fn origins_are_shown_where_the_client_can_show_them() {
     let page = "<p class=''>";
@@ -326,7 +423,7 @@ const TAILWIND: &str = r"
 exports.__unstable__loadDesignSystem = async css => {
   if (css.includes('fail')) throw new Error('failed on purpose');
   return {
-    theme: { prefix: null },
+    theme: { prefix: css.includes('prefix(tw)') || css.includes('./app.css') ? 'tw' : null },
     getClassList: () => (css.match(/--x-\w+/g) ?? []).map(name => [name.slice(4), { modifiers: [] }]),
     getVariants: () => [{ name: 'hover', values: [], isArbitrary: false, hasDash: true }],
   };
@@ -340,7 +437,7 @@ fn with_tailwind(name: &str, entry: &str) -> (PathBuf, PathBuf, PathBuf) {
             ("page.html", PAGE),
             ("app.css", entry),
             ("node_modules/tailwindcss/package.json", &version("4.3.5")),
-            ("node_modules/tailwindcss/index.js", TAILWIND),
+            ("node_modules/tailwindcss/dist/lib.js", TAILWIND),
         ],
     );
     let (page, entry) = (root.join("page.html"), root.join("app.css"));
@@ -348,7 +445,7 @@ fn with_tailwind(name: &str, entry: &str) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 fn version(version: &str) -> String {
-    json!({"name": "tailwindcss", "version": version, "main": "index.js"}).to_string()
+    json!({"name": "tailwindcss", "version": version, "main": "dist/lib.js"}).to_string()
 }
 
 const PAGE: &str = "<p class=''>";
@@ -376,7 +473,6 @@ fn labels(client: &mut Client, path: &Path) -> Vec<String> {
 }
 
 #[test]
-#[cfg_attr(windows, ignore = "抽出が Windows のパスを読めない")]
 fn utilities_follow_the_saved_entry_and_the_installed_version() {
     let entry = "@import \"tailwindcss\";\n@theme { --x-one: 1 }";
     let (root, page, css) = with_tailwind("tailwind", entry);
@@ -411,9 +507,34 @@ fn utilities_follow_the_saved_entry_and_the_installed_version() {
     assert_eq!(errors.matches("read 1 classes").count(), 3, "{errors}");
 }
 
+/// 接頭辞は初めにだけ書き、ほかから読み込まれるだけのファイルは入口にしない。
+#[test]
+fn prefixes_come_from_the_file_that_imports_the_others() {
+    let part = "@import \"tailwindcss\" prefix(tw);\n@theme { --x-one: 1 }";
+    let (root, page, css) = with_tailwind("prefix", part);
+    write_file(
+        &root.join("main.css"),
+        "@import \"./app.css\";\n@theme { --x-two: 2 }",
+    );
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&page, PAGE);
+    assert_eq!(labels(&mut client, &page), ["tw:"]);
+    client.did_change(&page, &json!([{"text": "<p class='tw:hover:'>"}]));
+    let found = client.completed(&page, (0, 19)).unwrap();
+    assert_eq!(found, ["two", "hover:"]);
+    // 読み込む側がなくなれば、入口になる。
+    fs::remove_file(root.join("main.css")).unwrap();
+    client.file_changed(&root.join("main.css"), 3);
+    client.did_change(&page, &json!([{"text": PAGE}]));
+    assert_eq!(labels(&mut client, &page), ["tw:"]);
+    client.did_change(&page, &json!([{"text": "<p class='tw:'>"}]));
+    assert_eq!(client.completed(&page, (0, 13)).unwrap(), ["one", "hover:"]);
+    let errors = client.finish();
+    assert!(errors.contains(&css.display().to_string()), "{errors}");
+}
+
 /// まだ索引にないものや、使うファイルの分からない入口への変更も、見落とさない。
 #[test]
-#[cfg_attr(windows, ignore = "抽出が Windows のパスを読めない")]
 fn changes_during_the_first_reading_are_followed() {
     let entry = "@import \"tailwindcss\";\n@theme { --x-one: 1 }";
     for delay in [0, 1, 2, 5, 10, 20, 50] {
@@ -441,7 +562,6 @@ fn changes_during_the_first_reading_are_followed() {
 
 /// 失敗しても前の一覧を使い、関わりのない変更では試し直さない。
 #[test]
-#[cfg_attr(windows, ignore = "抽出が Windows のパスを読めない")]
 fn failures_are_not_repeated_until_something_is_fixed() {
     let entry = "@import \"tailwindcss\";\n@config \"./theme.js\";\n@theme { --x-one: 1 }";
     let (root, page, css) = with_tailwind("failing", entry);

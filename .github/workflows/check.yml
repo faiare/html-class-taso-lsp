@@ -108,3 +108,33 @@ jobs:
           path: target/bundle/*.tar.gz
           if-no-files-found: error
           retention-days: 7
+
+  # 公式の実装との突き合わせと、無作為の試験。
+  oracle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Install every version of Tailwind CSS
+        working-directory: tools/oracle/tailwind
+        run: |
+          for lock in */package-lock.json; do
+            (cd "$(dirname "$lock")" && npm ci --ignore-scripts --legacy-peer-deps --no-audit --no-fund)
+          done
+      - name: Install the parsers and the stylesheets to compare
+        run: |
+          for name in classes styles; do
+            (cd "tools/oracle/$name" && npm ci --ignore-scripts --no-audit --no-fund)
+          done
+      - run: cargo build --locked --release --bins --examples
+      - run: node tools/oracle/tailwind/compare.mjs
+      - run: node tools/oracle/styles/compare.mjs
+      # 公開されているパッケージの中の、JavaScript と Vue を読む。
+      - run: node tools/oracle/classes/compare.mjs tools/oracle/styles/node_modules
+      - run: python3 -I tools/fuzz/fuzz.py --seed 1 --seconds 60

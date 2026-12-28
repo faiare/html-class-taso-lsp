@@ -348,7 +348,103 @@ fn entries_expire_with_the_files_they_used() {
         assert!(!index.expire(&nothing, &[]));
     }
     // 入口でなくなれば、抽出の結果も捨てる。
-    index.apply([(entry.clone(), Some(Arc::new(Summary::default())))]);
+    index.apply([(entry.clone(), Some(Arc::new(Summary::default())))], None);
     index.extracted(&entry, Some(Arc::default()), Vec::new());
     assert_eq!(index.catalogs_for(&path("page.html")).len(), 0);
+}
+
+fn entry_names(index: &Index, root: &Path) -> Vec<String> {
+    let entries = index
+        .entries()
+        .map(|(path, _)| path.strip_prefix(root).unwrap());
+    entries
+        .map(|path| path.to_str().unwrap().replace('\\', "/"))
+        .collect()
+}
+
+/// ほかから読み込まれるだけのものは、入口ではない。依存パッケージを通していても同じ。
+#[test]
+fn entries_are_found_through_packages() {
+    let root = written(
+        "index",
+        "through",
+        &[
+            ("web/app.css", "@import 'theme/all.css';"),
+            ("web/relative.css", "@import './part.css';"),
+            ("web/part.css", "@import 'tailwindcss';"),
+            ("web/plain.css", "@import 'theme/plain.css';"),
+            ("node_modules/theme/all.css", "@import './base';"),
+            ("node_modules/theme/base.css", "@import 'tailwindcss';"),
+            ("node_modules/theme/plain.css", ".plain {}"),
+            (
+                "node_modules/tailwindcss/package.json",
+                "{\"style\": \"index.css\"}",
+            ),
+            ("node_modules/tailwindcss/index.css", "@layer theme;"),
+        ],
+    );
+    let mut index = load(Folders::new([&root]));
+    assert_eq!(
+        entry_names(&index, &root),
+        ["web/app.css", "web/relative.css"]
+    );
+    let app = root.join("web/app.css");
+    index.started(&app);
+    index.extracted(&app, Some(Arc::default()), vec![app.clone()]);
+
+    // 編集の途中で、読み込む文が崩れても、一覧を捨てない。
+    let broken = opened(&app, "@import 'theme/al");
+    change(&mut index, &[&app], &[], &broken);
+    assert_eq!(index.catalogs_for(&root.join("web/page.html")).len(), 1);
+    assert!(!index.imported().reached[&root].contains(&*root.join("node_modules/theme/all.css")));
+    // 依存パッケージのスタイルシートが変われば、それを使う入口だけを抽出し直す。
+    index.started(&root.join("web/relative.css"));
+    let base = root.join("node_modules/theme/base.css");
+    assert!(index.expire(&HashSet::from([&*base]), &[]));
+    let pending = index.entries().filter(|(_, entry)| entry.is_pending);
+    assert_eq!(pending.map(|(path, _)| path).collect::<Vec<_>>(), [app]);
+
+    // 依存パッケージが Tailwind を使わなくなった。
+    write(&base, ".base {}");
+    change(&mut index, &[], &[&base], &broken);
+    assert_eq!(entry_names(&index, &root), ["web/relative.css"]);
+}
+
+/// 入口は作業フォルダーの中だけで使うので、ほかのフォルダーから読み込まれていても残す。
+#[test]
+fn folders_have_their_own_entries() {
+    let root = written(
+        "index",
+        "own",
+        &[
+            ("web/app.css", "@import '../ui/theme.css';"),
+            ("ui/theme.css", "@import 'tailwindcss';"),
+        ],
+    );
+    let (web, ui) = (root.join("web"), root.join("ui"));
+    let mut index = load(Folders::new([&root]));
+    assert_eq!(entry_names(&index, &root), ["web/app.css"]);
+    index.set_folders(Folders::new([&web, &ui]));
+    assert_eq!(entry_names(&index, &root), ["ui/theme.css", "web/app.css"]);
+}
+
+/// 名前で読み込む、同じリポジトリの中のパッケージ。
+#[cfg(unix)]
+#[test]
+fn entries_are_found_through_linked_packages() {
+    use std::os::unix::fs::symlink;
+
+    let root = written(
+        "index",
+        "linked",
+        &[
+            ("apps/web/app.css", "@import '@acme/ui/theme.css';"),
+            ("packages/ui/theme.css", "@import 'tailwindcss';"),
+        ],
+    );
+    let scope = root.join("node_modules/@acme");
+    fs::create_dir_all(&scope).unwrap();
+    symlink(root.join("packages/ui"), scope.join("ui")).unwrap();
+    let index = load(Folders::new([&root]));
+    assert_eq!(entry_names(&index, &root), ["apps/web/app.css"]);
 }

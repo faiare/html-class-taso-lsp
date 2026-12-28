@@ -168,6 +168,7 @@ fn written_classes_are_not_offered_again() {
         support::index(&[("a.css", ".p-4 {} .p-5 {}")])
             .files()
             .map(|(path, summary)| (path.to_path_buf(), Some(summary.clone()))),
+        None,
     );
     assert_eq!(
         labels(&index, "p-4 $0p"),
@@ -258,11 +259,7 @@ fn long_lists_are_cut() {
 fn lists_are_incomplete_until_the_extraction_ends() {
     let mut index = index(&[("a.css", ".a {}")]);
     let entry = support::path("app.css");
-    let summary = html_class_taso_lsp::index::Summary {
-        is_entry: true,
-        ..Default::default()
-    };
-    index.apply([(entry.clone(), Some(summary.into()))]);
+    index.apply([(entry.clone(), Some(support::entry()))], None);
     let state = |index: &Index| {
         let (found, _) = completed(index, "page.html", "<p class='$0'>");
         let found = found.unwrap();
@@ -273,4 +270,45 @@ fn lists_are_incomplete_until_the_extraction_ends() {
     assert_eq!(state(&index), (1, true));
     index.extracted(&entry, None, Vec::new());
     assert_eq!(state(&index), (1, false));
+}
+
+/// 引用符のない所には、そのまま書ける名前だけを出す。
+#[test]
+fn only_writable_names_are_offered_without_quotes() {
+    let mut index = index(&[(
+        "a.css",
+        ".on {} .on-top {} .on\\/off {} .on\\=x {} .\\31 on {}",
+    )]);
+    let found = catalog("4.3.5", &["one", "w-on"], &["on"]);
+    extracted(&mut index, "app.css", found);
+    let all = [
+        "on", "on-top", "on/off", "on=x", "on:", "one", "1on", "w-on",
+    ];
+    for (name, source, expected) in [
+        (
+            "a.vue",
+            "<template><p :class=\"{ on$0: x }\"/></template>",
+            vec!["on", "one"],
+        ),
+        ("a.tsx", "cn({ on$0: x })", vec!["on", "one"]),
+        ("a.tsx", "cn({ 'on$0': x })", all.to_vec()),
+        (
+            "a.svelte",
+            "<p class:on$0={x}>",
+            vec!["on", "on-top", "on:", "one", "1on", "w-on"],
+        ),
+        ("a.html", "<p class=on$0>", all.to_vec()),
+    ] {
+        let (found, _) = completed(&index, name, source);
+        let mut labels: Vec<_> = found
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        let mut expected = expected.clone();
+        labels.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(labels, expected, "{source}");
+    }
 }

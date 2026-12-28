@@ -12,7 +12,7 @@ use html_class_taso_lsp::completion::{MAX_ITEMS, complete};
 use html_class_taso_lsp::definition::declarations;
 use html_class_taso_lsp::folders::Folders;
 use html_class_taso_lsp::hover::hover;
-use html_class_taso_lsp::index::Index;
+use html_class_taso_lsp::index::{Index, Summary};
 use html_class_taso_lsp::project::{Changes, Opened, load, reload};
 use serde_json::json;
 
@@ -89,6 +89,7 @@ fn long_values_are_read_quickly() {
         "a:".repeat(1_500_000),
         "!".repeat(1_000_000),
         "/".repeat(1_000_000),
+        "&".repeat(1_000_000),
     ] {
         let shown: String = value.chars().take(10).collect();
         for source in [
@@ -197,6 +198,40 @@ fn strange_files_do_not_hide_the_others() {
     }
 }
 
+/// 入口の決め直しは、メインループで行う。
+#[test]
+fn entries_among_many_stylesheets_are_found_quickly() {
+    let sheets: Vec<(String, String)> = (0..20_000)
+        .map(|at| {
+            let source = format!("@import './{}.css'; @import 'tailwindcss';", at + 1);
+            (format!("{at}.css"), source)
+        })
+        .collect();
+    let sheets: Vec<_> = sheets
+        .iter()
+        .map(|(name, text)| (&**name, &**text))
+        .collect();
+    let mut index = within("a chain", || index(&sheets));
+    assert_eq!(index.entries().count(), 1);
+    // 読み込むものの変わらない編集では、決め直さない。
+    let sheet = html_class_taso_lsp::styles::read(
+        "/* a */ @import './6.css'; @import 'tailwindcss'; .a {}",
+        html_class_taso_lsp::language::Syntax::Css,
+    );
+    let summary = Arc::new(Summary {
+        sheet,
+        stored: None,
+    });
+    let start = Instant::now();
+    assert!(index.apply([(path("5.css"), Some(summary))], None));
+    eprintln!("an edit without imports: {:?}", start.elapsed());
+    let start = Instant::now();
+    index.apply([(path("5.css"), Some(Arc::default()))], None);
+    eprintln!("an edit of imports: {:?}", start.elapsed());
+    assert_eq!(index.entries().count(), 2);
+    assert!(start.elapsed() < LIMIT);
+}
+
 /// 互いに読み込むファイルと、どこにもないものを大量に読み込むファイル。
 #[test]
 fn imports_are_followed_within_limits() {
@@ -215,6 +250,12 @@ fn imports_are_followed_within_limits() {
     write(&root.join("a.css"), "@import 'ring/0.css';");
     let index = within("ring", || load(Folders::new([&root])));
     assert_eq!(index.imported().files.len(), 2000);
+
+    // 同じファイルの、違う書き方。
+    let same = "@import 'tailwindcss';\n".to_owned() + &many("@import './b.css?#';\n", 200_000);
+    let root = directory("same", &[("a.css", &same), ("b.css", ".b {}")]);
+    let index = within("same", || load(Folders::new([&root])));
+    assert_eq!(index.entries().count(), 1);
 
     let missing = many("@import 'missing-#';\n", 200_000);
     let root = directory("missing", &[("a.css", &missing), ("b.css", ".b {}")]);

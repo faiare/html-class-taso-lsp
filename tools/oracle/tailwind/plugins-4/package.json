@@ -1,0 +1,18 @@
+{
+  "private": true,
+  "dependencies": {
+    "@headlessui/tailwindcss": "0.2.2",
+    "@heroui/theme": "2.4.26",
+    "@tailwindcss/aspect-ratio": "0.4.2",
+    "@tailwindcss/container-queries": "0.1.1",
+    "@tailwindcss/forms": "0.5.11",
+    "@tailwindcss/node": "4.3.5",
+    "@tailwindcss/typography": "0.5.20",
+    "daisyui": "5.8.3",
+    "tailwind-scrollbar": "4.0.2",
+    "tailwindcss": "4.3.5",
+    "tailwindcss-animate": "1.0.7",
+    "tailwindcss-react-aria-components": "2.2.0",
+    "tw-animate-css": "1.5.0"
+  }
+}

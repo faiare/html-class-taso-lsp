@@ -24,27 +24,35 @@ pub fn page(name: &str, source: &str) -> Page {
 /// ディスクにない、`/p` の中のスタイルシートの索引。
 pub fn index(files: &[(&str, &str)]) -> Index {
     let mut index = Index::new(Folders::new(["/p"]));
-    index.apply(files.iter().map(|(name, source)| {
-        let syntax = match Language::of(Path::new(name)) {
-            Some(Language::Style(syntax)) => syntax,
-            _ => Syntax::Css,
-        };
-        let summary = Summary {
-            sheet: read(source, syntax),
-            is_entry: false,
-        };
-        (path(name), Some(Arc::new(summary)))
-    }));
+    index.apply(
+        files.iter().map(|(name, source)| {
+            let syntax = match Language::of(Path::new(name)) {
+                Some(Language::Style(syntax)) => syntax,
+                _ => Syntax::Css,
+            };
+            let summary = Summary {
+                sheet: read(source, syntax),
+                stored: None,
+            };
+            (path(name), Some(Arc::new(summary)))
+        }),
+        None,
+    );
     index
+}
+
+/// 入口のスタイルシート。
+pub fn entry() -> Arc<Summary> {
+    let sheet = read("@import 'tailwindcss';", Syntax::Css);
+    Arc::new(Summary {
+        sheet,
+        stored: None,
+    })
 }
 
 /// `index` に、入口 `entry` から抽出できた一覧を加える。
 pub fn extracted(index: &mut Index, entry: &str, catalog: Catalog) {
-    let summary = Summary {
-        is_entry: true,
-        ..Summary::default()
-    };
-    index.apply([(path(entry), Some(Arc::new(summary)))]);
+    index.apply([(path(entry), Some(self::entry()))], None);
     index.started(&path(entry));
     index.extracted(&path(entry), Some(Arc::new(catalog)), Vec::new());
 }

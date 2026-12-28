@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::classes::{ClassList, Escape, Shape};
 use crate::index::Index;
 use crate::page::Page;
 use crate::tailwind::Catalog;
@@ -139,6 +140,7 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
     let used: HashSet<Cow<str>> = used.map(Cow::Borrowed).collect();
 
     let mut names = Names {
+        list,
         typed: &typed,
         seen: used,
         found: Vec::new(),
@@ -155,6 +157,7 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
         }
     }
     let mut stacked = Names {
+        list,
         typed: &typed,
         seen: HashSet::new(),
         found: Vec::new(),
@@ -222,6 +225,7 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
 
 /// 打たれた文字に合う候補を集める。同じ名前は、先のものだけを残す。
 struct Names<'a> {
+    list: &'a ClassList,
     typed: &'a str,
     seen: HashSet<Cow<'a, str>>,
     found: Vec<Candidate<'a>>,
@@ -262,7 +266,21 @@ impl<'a> Names<'a> {
         if name.is_empty() || name.len() > MAX_NAME {
             return None;
         }
-        Fit::of(name, self.typed)
+        Fit::of(name, self.typed).filter(|_| is_writable(self.list, name))
+    }
+}
+
+/// `list` の中に `name` を書けるか。引用符のない所には、書けない文字がある。
+fn is_writable(list: &ClassList, name: &str) -> bool {
+    match (list.shape, list.escape) {
+        // `{ name: … }` の `name`。
+        (Shape::Name, Escape::Script | Escape::ScriptInHtml) => {
+            let is_part = |character: char| character.is_alphanumeric() || "_$".contains(character);
+            name.chars().all(is_part) && !name.starts_with(|first: char| first.is_numeric())
+        }
+        // Svelte の `class:name`。
+        (Shape::Name, Escape::None) => !name.contains(['=', '/', '>', '"', '\'']),
+        _ => true,
     }
 }
 

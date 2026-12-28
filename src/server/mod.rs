@@ -793,10 +793,9 @@ impl Server {
         Arc::make_mut(&mut self.snapshot.index).started(&entry);
         self.is_extracting = true;
         self.disturbed = None;
-        let folders = self.snapshot.index.folders().clone();
         let events = self.events.clone();
         self.extractor.spawn(move || {
-            let extracted = catch_unwind(AssertUnwindSafe(|| extract(&entry, &folders)));
+            let extracted = catch_unwind(AssertUnwindSafe(|| extract(&entry)));
             let extracted = extracted.unwrap_or_else(|_| Extracted {
                 result: Err(Failure::Broken("the extraction panicked".into())),
                 files: vec![entry.clone()],

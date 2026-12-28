@@ -44,7 +44,9 @@ installed in the project, together with the project's configuration and plugins,
 JavaScript engine ([QuickJS](https://github.com/quickjs-ng/quickjs)). The list therefore matches the
 installed version and the project's theme.
 
-- With version 4, the server starts from each `.css` file that imports `tailwindcss`.
+- With version 4, the server starts from each `.css` file that imports `tailwindcss`, directly or
+  through other stylesheets and packages. A file that another stylesheet imports is read only as a
+  part of that stylesheet.
 - With version 3, it starts from each `tailwind.config.{js,cjs,mjs,ts,cts,mts}`.
 - When there are several, a document uses the one nearest to it.
 - Without an installed `tailwindcss` package, only the classes in stylesheets are completed.

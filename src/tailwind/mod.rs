@@ -1,16 +1,17 @@
 //! プロジェクトに入っている Tailwind を動かして、クラスとバリアントの一覧を抽出する。
 //!
-//! クラスの知識は持たない。版ごとの違いは、すべて `boot.js` の中で吸収する。
+//! クラスの知識は持たない。版ごとの違いは、すべて `js/` の中で吸収する。
 
 mod runtime;
-mod typescript;
+mod script;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::styles::Sheet;
+use crate::styles::{Import, Sheet};
 
 /// 1 つの入口から抽出した一覧。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -20,6 +21,7 @@ pub struct Catalog {
     pub classes: Vec<Box<str>>,
     pub variants: Vec<Variant>,
     /// 抽出に使ったファイル。変わったら抽出し直す。`node_modules` の中は、Tailwind の `package.json` だけ。
+    /// 入口がリンクの先にあっても、入口と同じ書き方のパスにする。
     pub files: Vec<PathBuf>,
     /// v4 の `prefix(tw)` の `tw`。`classes` の名前には付いていない。v3 の `prefix` は名前に付いているので `None`。
     pub prefix: Option<Box<str>>,
@@ -89,13 +91,98 @@ pub fn is_config(path: &Path) -> bool {
     rest.is_some_and(|extension| ["js", "cjs", "mjs", "ts", "cts", "mts"].contains(&extension))
 }
 
-/// 抽出の入口になりうるファイルか。v3 の設定か、Tailwind を読み込むスタイルシート。
+fn is_stylesheet(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "css")
+}
+
+/// Tailwind のクラスか、その値を読み込むか。`preflight` は、要素の見た目を揃えるだけ。
+fn is_tailwind(import: &Import) -> bool {
+    let rest = import.target.strip_prefix("tailwindcss");
+    let part = rest.map(|rest| rest.strip_suffix(".css").unwrap_or(rest));
+    part.is_some_and(|part| part.is_empty() || part.starts_with('/') && part != "/preflight")
+}
+
+/// `files` のうちの、抽出の入口。v3 の設定と、Tailwind を読み込むスタイルシート。
+///
+/// Tailwind を読み込むスタイルシートが、ほかから `@import` で読み込まれていれば、読み込む側だけを入口に
+/// する。テーマの続きは、たいてい読み込む側に書かれている。
+///
+/// `link` は、書かれた `@import` の指す先。分からなければ `None` で、相対の指定だけをたどる。
 #[must_use]
-pub fn is_entry(path: &Path, sheet: &Sheet) -> bool {
-    let mut imports = sheet.imports.iter().map(|import| &*import.target);
-    is_config(path)
-        || path.extension().is_some_and(|extension| extension == "css")
-            && imports.any(|target| target == "tailwindcss" || target.starts_with("tailwindcss/"))
+pub fn entries<'a>(
+    files: impl IntoIterator<Item = (&'a Path, &'a Sheet)>,
+    link: impl Fn(&Path, &Import) -> Option<&'a Path>,
+) -> BTreeSet<&'a Path> {
+    let mut found = BTreeSet::new();
+    let mut sheets = BTreeMap::new();
+    for (path, sheet) in files {
+        if is_config(path) {
+            found.insert(path);
+        } else if is_stylesheet(path) {
+            sheets.insert(path, sheet);
+        }
+    }
+    let mut above: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
+    for (path, sheet) in &sheets {
+        for import in &sheet.imports {
+            let target = link(path, import).filter(|target| sheets.contains_key(target));
+            let target = target.or_else(|| imported(path, import, &sheets));
+            if let Some(target) = target.filter(|target| target != path) {
+                above.entry(target).or_default().push(path);
+            }
+        }
+    }
+    let uses = |path: &Path| sheets[path].imports.iter().any(is_tailwind);
+    // それぞれから上にたどる。値は、どこからたどったときに着いたか。
+    let mut seen: BTreeMap<&Path, &Path> = BTreeMap::new();
+    for start in sheets.keys().copied().filter(|path| uses(path)) {
+        // 前にたどった所には、もう入口がある。
+        let mut has_root = seen.contains_key(start);
+        let mut waiting = vec![start];
+        while let Some(path) = waiting.pop() {
+            if let Some(walk) = seen.get(path) {
+                has_root |= *walk != start;
+                continue;
+            }
+            seen.insert(path, start);
+            match above.get(path) {
+                Some(more) => waiting.extend(more),
+                None => {
+                    has_root = true;
+                    found.insert(path);
+                }
+            }
+        }
+        // 輪になって読み込み合っていて、いちばん上がない。
+        if !has_root {
+            found.insert(start);
+        }
+    }
+    found
+}
+
+/// `path` の `import` が相対の指定で読み込む、`sheets` の中のもの。
+fn imported<'a>(
+    path: &Path,
+    import: &Import,
+    sheets: &BTreeMap<&'a Path, &Sheet>,
+) -> Option<&'a Path> {
+    let mut target = path.parent()?.to_owned();
+    for part in Path::new(&*import.target).components() {
+        match part {
+            Component::Normal(name) => target.push(name),
+            Component::ParentDir => {
+                target.pop();
+            }
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let find = |target: &Path| sheets.get_key_value(target).map(|(path, _)| *path);
+    find(&target).or_else(|| {
+        target.as_mut_os_string().push(".css");
+        find(&target)
+    })
 }
 
 /// 入口 `path` の Tailwind を動かす。時間がかかるので、裏のスレッドで呼ぶ。
@@ -104,11 +191,24 @@ pub fn is_entry(path: &Path, sheet: &Sheet) -> bool {
 ///
 /// Tailwind が入っていないか、設定が動かないとき。
 pub fn extract(path: &Path) -> Result<Catalog, Failure> {
+    /// `js/tailwind.js` の `run` の返すもの。
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
+    #[serde(untagged)]
+    enum Answer {
+        Failed {
+            failure: String,
+        },
+        Found(Written),
+        #[serde(rename_all = "camelCase")]
+        Unused {
+            #[allow(dead_code, reason = "見分けるためだけの項目")]
+            is_entry: bool,
+        },
+    }
+
+    #[derive(Deserialize)]
     struct Written {
         version: String,
-        is_entry: bool,
         classes: Vec<Box<str>>,
         variants: Vec<Variant>,
         prefix: Option<Box<str>>,
@@ -116,11 +216,13 @@ pub fn extract(path: &Path) -> Result<Catalog, Failure> {
     }
 
     let (written, files) = runtime::run(path).map_err(Failure::Broken)?;
-    let written: Written = serde_json::from_str(&written)
+    let answer = serde_json::from_str(&written)
         .map_err(|error| Failure::Broken(format!("unreadable class list: {error}")))?;
-    if !written.is_entry {
-        return Err(Failure::NotUsed);
-    }
+    let written = match answer {
+        Answer::Found(written) => written,
+        Answer::Unused { .. } => return Err(Failure::NotUsed),
+        Answer::Failed { failure } => return Err(Failure::Broken(runtime::clarify(&failure))),
+    };
     Ok(Catalog {
         version: written.version,
         classes: written.classes,

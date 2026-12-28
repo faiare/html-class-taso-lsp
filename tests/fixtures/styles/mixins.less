@@ -1,0 +1,26 @@
+@import (reference) "variables.less";
+@import "@{theme}/colors";
+@prefix: app;
+@detached: { .from-detached { color: red; } };
+
+// .commented { it's }
+.rounded(@radius: 4px; @corner: top) when (@radius > 0) { border-radius: @radius; }
+.bordered { border: 1px solid; }
+#shapes() { .circle() { border-radius: 50%; } }
+
+.@{prefix}-button { &-icon { color: red; } .label { color: blue; } }
+
+.button {
+  .bordered;
+  .rounded(2px; bottom) !important;
+  #shapes > .circle();
+  &:extend(.base all);
+
+  &-primary, &-danger { .bordered(); &:hover { color: fade(#fff, 50%); } }
+  &-@{size} { width: ~"calc(100% - @{gap})"; }
+  & when (@mode = dark) { &-dark { color: white; } }
+  @media @phone { &.is-small { width: 100% } }
+}
+
+.wrapper { .on-hover({ .tooltip { display: block; } }); }
+.guarded when (default()) { color: red }

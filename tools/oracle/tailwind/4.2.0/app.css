@@ -1,0 +1,4 @@
+@import "tailwindcss" prefix(tw);
+@theme { --color-brand: #123456; --breakpoint-tall: 80rem; }
+@utility plug { color: red; }
+@custom-variant hocus (&:hover, &:focus);

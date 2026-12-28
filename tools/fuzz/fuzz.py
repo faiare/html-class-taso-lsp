@@ -66,13 +66,19 @@ PROJECT = {
     "src/main.css": '@import "tailwindcss";\n@import "ui/extra.css";\n@theme { --x-one: 1; --x-two: 2 }\n',
     "src/card.scss": '@use "ui";\n@media print {\n  .card { .title-2 { a: b } }\n}\n.card, .card:hover {}\n',
     "src/deep/deep.less": ".deep { .title-2; }\n.a\\:b\\/c {}\n",
+    "src/theme.css": '@import "tailwindcss";\n@import "ui/theme.css";\n@theme { --x-four: 4 }\n',
+    "src/view.blade.php": "<p @class(['card', 'one two' => $on]) class=\"{{ $a ? 'card' : '' }} p-4\">\n",
+    "src/list.vue": "<template><p :class=\"['card', { one: a, 'p-4': b }]\"/></template>\n",
+    "src/item.svelte": "<p class:card={a} class={['one', b && 'p-4']}>\n",
+    "src/button.ts": "export const a = cva('card', { variants: { size: { sm: 'one', lg: ['two'] } } });\n",
+    "node_modules/ui/theme.css": '@import "./extra.css";',
     "src/x.module.css": ".hidden {}",
     "node_modules/ui/package.json": '{"exports": {".": {"sass": "./_ui.scss"}, "./*": "./*"}}',
     "node_modules/ui/_ui.scss": '@forward "part"; .ui {}',
     "node_modules/ui/_part.scss": ".part {}",
     "node_modules/ui/extra.css": ".extra {}",
-    "node_modules/tailwindcss/package.json": '{"version": "4.3.5", "main": "index.js"}',
-    "node_modules/tailwindcss/index.js": TAILWIND,
+    "node_modules/tailwindcss/package.json": '{"version": "4.3.5", "main": "dist/lib.js"}',
+    "node_modules/tailwindcss/dist/lib.js": TAILWIND,
 }
 PIECES = [
     '<p class="', "<p class='", 'className="', '"', "'", ">", "<", "</p>", "<!--", "-->", "<style>",
@@ -81,7 +87,8 @@ PIECES = [
     "\ufeff", "あ", "😀", "e\u0301", "\u2028", ".card {", ".new-one { }", "&-foo {", "@media print {",
     '@import "tailwindcss";', '@import "tailwindcss" prefix(tw);', '@import "ui/extra.css";',
     '@import "./card.scss";', '@use "ui";', "--x-three: 1;", "hover:", "group-hover:", "tw:", "p-4",
-    "bg-[url(a:b)]", "[&>p]:", "title-", "card ",
+    '@import "./theme.css";', '@import "ui/theme.css";', ':class="[\'', "cn('", "cva(", "clsx({ ", "class:",
+    "class={", "@class(['", "' => $on", "' + ", "\\'", "&#39;", "bg-[url(a:b)]", "[&>p]:", "title-", "card ",
 ]  # fmt: skip
 ASKED = ["completion", "completion", "completion", "hover", "definition"]
 
@@ -270,7 +277,8 @@ class Session:
     def place(self, text):
         """カーソルを置ける所。多くは、`class` の値の中にする。"""
         if self.random.random() < 0.7:
-            values = list(re.finditer(r"""class(?:Name)?=(["'])(.*?)(?:\1|$)""", text, re.S))
+            pattern = r"""(?:class(?:Name)?=|cva\(|cn\(|\[|, )(["'])(.*?)(?:\1|$)"""
+            values = list(re.finditer(pattern, text, re.S))
         else:
             values = []
         if values:
@@ -338,7 +346,7 @@ class Session:
         elif choice == 2:
             path = self.root / "node_modules/tailwindcss/package.json"
             version = f"4.{self.random.randrange(9)}.0"
-            path.write_text(json.dumps({"version": version, "main": "index.js"}), "utf-8")
+            path.write_text(json.dumps({"version": version, "main": "dist/lib.js"}), "utf-8")
         elif choice == 3 and uri_of(path) in self.documents:
             text = self.documents[uri_of(path)].text
             path.write_bytes(text.encode("utf-8", "replace"))
@@ -419,10 +427,11 @@ class Session:
                 start, end = text.range(item["textEdit"]["range"])
                 if not start <= cursor <= end or "\n" in text.text[start:end]:
                     raise Failure(f"カーソルを含まない補完: {item}")
-                if not is_kept(html.unescape(text.text[start:cursor]), item) and not is_kept(
-                    text.text[start:cursor], item
-                ):
-                    raise Failure(f"相手の絞り込みで消える: {text.text[start:cursor]!r} {item}")
+                # 要らない `\` や文字参照を挟んで書いた所では、サーバーは読めても、相手の絞り込みで消える。
+                written = text.text[start:cursor]
+                read = html.unescape(written)
+                if not any(is_kept(typed, item) for typed in (written, read, read.replace("\\", ""))):
+                    raise Failure(f"相手の絞り込みで消える: {written!r} {item}")
 
     def choose(self, document, items):
         """候補を選び、スタイルシートのクラスなら、定義が見つかることを確かめる。"""
@@ -441,6 +450,9 @@ class Session:
         self.checked["chosen"] += 1
         params = {"textDocument": {"uri": document.uri}, "position": position(after, end, self.is_utf8)}
         if not self.server.ask("textDocument/definition", params):
+            # 構文の壊れた文書では、名前の `/` が、正規表現の終わりなどに読まれることがある。
+            if "/" in edit["newText"] and not self.server.ask("textDocument/completion", params):
+                return
             raise Failure(f"選んだクラスの定義がない: {item} {after[max(0, start - 100):end + 20]!r}")
 
     # 増分。

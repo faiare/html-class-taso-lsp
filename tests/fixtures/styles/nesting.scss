@@ -1,0 +1,38 @@
+@use "sass:math";
+@use 'config' with ($prefix: "app", $gap: 1.5rem);
+@import 'reset', "legacy/grid"; // .not-a-class {}
+
+$breakpoints: ("small": 576px, "large": map.get($sizes, large));
+
+@mixin media($name) {
+  @media (min-width: map.get($breakpoints, $name)) { @content; }
+}
+
+/* .commented { } */
+.card,
+.panel {
+  $self: &;
+  padding: math.div($gap, 2) .5em;
+
+  &-title,
+  &__body {
+    font: { family: $family; size: 1.25rem; }
+
+    &--large { background: url(//example.com/a.b.png) no-repeat; }
+    @include media("large") { &.is-wide { width: calc(100% - #{$gap}); } }
+  }
+
+  &:hover &-icon { @extend %icon; }
+  &:not(&--flat) > .shadow { content: "}"; }
+  @at-root .card-root { &-inner { color: red; } }
+  #{$self}__undecided { color: red; }
+}
+
+%icon { &-hidden { display: none; } .glyph { display: block; } }
+
+@each $name, $size in $breakpoints {
+  .col-#{$name} { width: $size; &-half { width: 50%; } }
+  .cols .col { width: $size; }
+}
+
+@keyframes fade { 0% { opacity: 0; } 50.5% { opacity: .5; } }

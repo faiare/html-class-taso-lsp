@@ -1,0 +1,15 @@
+2: @ base.css
+3: @ tailwindcss
+10: .md:w-1/2 (md\:w-1\/2, 10-20)
+11: .10 (\31 0, 10-20)
+11: .first (first, 10-20)
+11: .second (second, 10-20)
+15: .active (active, 15-15)
+16: .child (child, 16-16)
+17: .nested (nested, 17-19)
+18: .deep (deep, 18-18)
+22: .article (article, 22-22)
+22: .figure (figure, 22-22)
+23: .in-container (in-container, 23-23)
+24: .in-supports (in-supports, 24-24)
+26: .日本語 (日本語, 26-26)

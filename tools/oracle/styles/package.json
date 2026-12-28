@@ -1,0 +1,33 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "PostCSS・Sass・Less との突き合わせ。開発のときだけ使う。",
+  "dependencies": {
+    "@fortawesome/fontawesome-free": "^7.3.1",
+    "@primer/css": "^22.3.5",
+    "@wordpress/components": "^45.2.1",
+    "animate.css": "^4.1.1",
+    "antd4": "npm:antd@^4.24.16",
+    "bootstrap": "^5.3.9",
+    "bootstrap3": "npm:bootstrap@^3.4.1",
+    "bootstrap4": "npm:bootstrap@^4.6.2",
+    "bulma": "^1.0.4",
+    "element-plus": "^2.14.10",
+    "element-ui": "^2.15.14",
+    "font-awesome": "^4.7.0",
+    "foundation-sites": "^6.9.0",
+    "less": "^4.9.1",
+    "postcss": "^8.5.35",
+    "postcss-less": "^9.0.0",
+    "postcss-scss": "^4.0.9",
+    "postcss-selector-parser": "^7.2.1",
+    "postcss-value-parser": "^4.2.0",
+    "react-datepicker": "^9.1.0",
+    "sass": "^2.3.0",
+    "semantic-ui-less": "^2.5.0",
+    "tailwindcss": "^4.3.5",
+    "uikit": "^3.25.34",
+    "vant": "^3.6.16",
+    "view-design": "^4.7.0"
+  }
+}

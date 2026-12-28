@@ -73,6 +73,7 @@ pub fn follow(index: &Index, changes: &Changes, opened: &Opened) -> Imported {
         places: Places::new(index.folders()),
         manifests: Mutex::default(),
         modules: Mutex::default(),
+        found: Mutex::default(),
     };
     walk.run()
 }
@@ -86,7 +87,12 @@ struct Walk<'a> {
     manifests: Mutex<HashMap<PathBuf, Option<Arc<Value>>>>,
     /// ディレクトリから見える `node_modules`。近いものが先。
     modules: Mutex<HashMap<PathBuf, Arc<[PathBuf]>>>,
+    /// 探し終えたもの。同じものは、何度書かれていても、1 度だけ探す。
+    found: Mutex<HashMap<Wanted, Option<PathBuf>>>,
 }
+
+/// 書かれたディレクトリと、`?` などを除いたものと、書き方。
+type Wanted = (PathBuf, String, Syntax);
 
 impl Walk<'_> {
     fn run(&self) -> Imported {
@@ -115,7 +121,6 @@ impl Walk<'_> {
                 .filter_map(|&(at, target, uses)| {
                     let importer = &next[at].0;
                     let found = self.resolve(importer, target)?;
-                    let found = found.and_then(|found| self.named(&found));
                     Some((importer.clone(), target, uses, found))
                 })
                 .collect();
@@ -229,7 +234,7 @@ impl Walk<'_> {
         })
     }
 
-    /// `importer` に書かれた `target` のファイル。たどらない書き方なら `None`、見つからなければ `Some(None)`。
+    /// `importer` に書かれた `target` のファイルの名前。たどらない書き方なら `None`、見つからなければ `Some(None)`。
     fn resolve(&self, importer: &Path, target: &str) -> Option<Option<PathBuf>> {
         let syntax = syntax(importer)?;
         let directory = importer.parent()?;
@@ -249,14 +254,24 @@ impl Walk<'_> {
         if target.is_empty() || is_alias(target) || package.is_some_and(is_alias) {
             return None;
         }
-        if let Some(package) = package {
-            return Some(self.package(directory, package, syntax));
+        let wanted = (directory.to_owned(), target.to_owned(), syntax);
+        let found = &self.found;
+        let known = found.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = known.get(&wanted) {
+            return Some(known.clone());
         }
-        let found = file(&directory.join(target), syntax);
-        if found.is_some() || target.starts_with('.') {
-            return Some(found);
-        }
-        Some(self.package(directory, target, syntax))
+        drop(known);
+        let path = match package {
+            Some(package) => self.package(directory, package, syntax),
+            None => file(&directory.join(target), syntax).or_else(|| {
+                let is_relative = target.starts_with('.');
+                (!is_relative).then(|| self.package(directory, target, syntax))?
+            }),
+        };
+        let path = path.and_then(|path| self.named(&path));
+        let mut known = found.lock().unwrap_or_else(PoisonError::into_inner);
+        known.insert(wanted, path.clone());
+        Some(path)
     }
 
     /// `directory` から見える依存パッケージの中の `target`。`target` は、パッケージの名前から始まる。

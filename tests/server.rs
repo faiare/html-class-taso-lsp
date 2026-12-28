@@ -511,7 +511,7 @@ fn utilities_follow_the_saved_entry_and_the_installed_version() {
 #[test]
 fn prefixes_come_from_the_file_that_imports_the_others() {
     let part = "@import \"tailwindcss\" prefix(tw);\n@theme { --x-one: 1 }";
-    let (root, page, css) = with_tailwind("prefix", part);
+    let (root, page, _) = with_tailwind("prefix", part);
     write_file(
         &root.join("main.css"),
         "@import \"./app.css\";\n@theme { --x-two: 2 }",
@@ -530,7 +530,7 @@ fn prefixes_come_from_the_file_that_imports_the_others() {
     client.did_change(&page, &json!([{"text": "<p class='tw:'>"}]));
     assert_eq!(client.completed(&page, (0, 13)).unwrap(), ["one", "hover:"]);
     let errors = client.finish();
-    assert!(errors.contains(&css.display().to_string()), "{errors}");
+    assert!(errors.contains("app.css"), "{errors}");
 }
 
 /// まだ索引にないものや、使うファイルの分からない入口への変更も、見落とさない。

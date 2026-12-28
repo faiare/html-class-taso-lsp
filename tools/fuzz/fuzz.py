@@ -447,6 +447,9 @@ class Session:
         around = after[begin:end] + after[end : end + 1]
         if item["kind"] != 7 or after[end : end + 1] not in tuple(" \n\"'") or re.search("[{}`<$]", around):
             return
+        # 前の文字列とつながって、一部しか分からない語の直後。
+        if start and after[start - 1] not in " \t\r\n\"'=:!":
+            return
         self.checked["chosen"] += 1
         params = {"textDocument": {"uri": document.uri}, "position": position(after, end, self.is_utf8)}
         if not self.server.ask("textDocument/definition", params):

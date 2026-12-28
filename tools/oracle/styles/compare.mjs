@@ -1,7 +1,7 @@
 // スタイルシートから読んだクラスと読み込むファイルを、PostCSS の構文木と、Sass・Less のコンパイルの結果と
 // 比べる。
 //
-//   (cd tools/oracle/styles && npm ci)
+//   (cd tools/oracle/styles && npm ci --ignore-scripts)
 //   cargo build --release --example sheets && node tools/oracle/styles/compare.mjs [<ファイルかディレクトリ>...]
 //
 // 何も指さなければ、package.json の公開されているソースと、tests/fixtures/styles/ を読む。

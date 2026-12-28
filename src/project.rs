@@ -17,9 +17,10 @@ use rayon::prelude::*;
 use crate::folders::{Folders, is_skipped};
 use crate::index::{Imported, Index, Summary};
 use crate::language::{Language, Syntax};
+use crate::log;
 use crate::page::Page;
 use crate::styles::{self, Sheet};
-use crate::tailwind::{self, Catalog, Failure};
+use crate::tailwind::{self, Catalog, Failure, Worker};
 use imports::targets;
 
 /// 読むファイルの大きさの上限。
@@ -99,21 +100,46 @@ pub fn installed(path: &Path) -> Option<&Path> {
 /// ファイルの内容。読めないか、[`MAX_SIZE`] を超えるなら `None`。UTF-8 でない所は、置き換え文字にする。
 #[must_use]
 pub fn read(path: &Path) -> Option<String> {
-    // 名前付きパイプは、開くだけで、書く相手が現れるまで返らない。
+    read_within(path, MAX_SIZE)
+}
+
+/// [`read`] と同じで、上限は `limit` バイト。
+fn read_within(path: &Path, limit: u64) -> Option<String> {
+    // 装置には、開くだけで何かが起こるものがある。
     if !path.is_file() {
         return None;
     }
     let mut source = Vec::new();
     // 読む間に増えても、上限までしか読まない。
-    let file = File::open(path).ok()?;
-    file.take(MAX_SIZE + 1).read_to_end(&mut source).ok()?;
-    if source.len() as u64 > MAX_SIZE {
+    let mut file = open(path)?.take(limit + 1);
+    file.read_to_end(&mut source).ok()?;
+    if source.len() as u64 > limit {
         return None;
     }
     Some(match String::from_utf8(source) {
         Ok(source) => source,
         Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
     })
+}
+
+/// 普通のファイルなら開く。
+///
+/// 名前付きパイプは、開くだけで、書く相手が現れるまで返らない。確かめてから開くまでに替わっても待たない。
+fn open(path: &Path) -> Option<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NONBLOCK: i32 = if cfg!(target_os = "linux") {
+            0o4000
+        } else {
+            0x4
+        };
+        options.custom_flags(O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
 }
 
 /// スタイルシートの要約。読み取りが落ちたものは空。
@@ -252,7 +278,8 @@ fn collect<'scope>(directory: &Path, found: &'scope Mutex<Vec<PathBuf>>, scope: 
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) => {
-            eprintln!("cannot open the directory {}: {error}", directory.display());
+            let directory = directory.display();
+            log::write(&format!("cannot open the directory {directory}: {error}"));
             return;
         }
     };
@@ -283,11 +310,27 @@ pub struct Extracted {
 
 /// 入口 `path` の Tailwind を動かす。時間がかかるので、裏のスレッドで呼ぶ。
 #[must_use]
-pub fn extract(path: &Path) -> Extracted {
-    let result = tailwind::extract(path);
+pub fn extract(worker: &Worker, path: &Path) -> Extracted {
+    let result = worker.extract(path);
     let files = match &result {
         Ok(catalog) => catalog.files.clone(),
         Err(_) => mentions::causes(path),
     };
     Extracted { result, files }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_pipes_do_not_block() {
+        let name = format!("html-class-taso-lsp-pipe-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let opened = open(&path);
+        fs::remove_file(&path).unwrap();
+        assert!(opened.is_none());
+    }
 }

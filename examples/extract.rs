@@ -1,15 +1,17 @@
 //! Tailwind の入口から抽出した一覧の、クラスの数・ハッシュ・バリアントの数を書き出す。
 //!
-//! `cargo run --release --example extract -- [--names | --json | --files] <入口>...`
+//! `cargo run --release --example extract -- [--names | --json | --files] [--server=<実行ファイル>] <入口>...`
 //!
 //! `--names` はクラスの名前を 1 行ずつ、`--json` はすべての項目を JSON で、`--files` は変わったら抽出し直す
-//! ファイルを書き出す。JSON は、`tools/oracle/tailwind/` で Node.js の結果との照合に使う。
+//! ファイルを書き出す。JSON は、`tools/oracle/tailwind/` で Node.js の結果との照合に使う。`--server` があれば、
+//! サーバーと同じように、その子プロセスの中で抽出する。
 
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
 
-use html_class_taso_lsp::tailwind::{Catalog, extract};
+use html_class_taso_lsp::log;
+use html_class_taso_lsp::tailwind::{Catalog, Worker, extract};
 use serde_json::json;
 
 fn main() -> ExitCode {
@@ -17,15 +19,25 @@ fn main() -> ExitCode {
     let (options, entries): (Vec<_>, Vec<_>) = env::args()
         .skip(1)
         .partition(|argument| argument.starts_with("--"));
+    let mut servers = options.iter();
+    let worker = servers.find_map(|option| option.strip_prefix("--server=").map(Worker::new));
+    let mut options = options.iter().map(String::as_str);
+    let option = options.find(|option| !option.starts_with("--server="));
     for entry in entries {
-        match extract(Path::new(&entry)) {
-            Ok(catalog) => write(&catalog, options.first().map(String::as_str)),
+        let path = Path::new(&entry);
+        let result = match &worker {
+            Some(worker) => worker.extract(path),
+            None => extract(path),
+        };
+        match result {
+            Ok(catalog) => write(&catalog, option),
             Err(failure) => {
                 eprintln!("{entry}: {failure}");
                 code = ExitCode::FAILURE;
             }
         }
     }
+    log::finish();
     code
 }
 

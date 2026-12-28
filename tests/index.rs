@@ -448,3 +448,40 @@ fn entries_are_found_through_linked_packages() {
     let index = load(Folders::new([&root]));
     assert_eq!(entry_names(&index, &root), ["apps/web/app.css"]);
 }
+
+#[test]
+fn entries_near_opened_documents_come_first() {
+    let mut index = index(&[]);
+    for name in ["a/app.css", "b/app.css", "c/d/app.css"] {
+        index.apply([(path(name), Some(support::entry()))], None);
+    }
+    let next = |index: &html_class_taso_lsp::index::Index, opened: &[&str]| {
+        let opened: Vec<_> = opened.iter().map(|name| path(name)).collect();
+        let next = index.next_entry(opened.iter().map(|path| path.as_path()));
+        next.map(std::path::Path::to_owned)
+    };
+    assert_eq!(next(&index, &[]), Some(path("a/app.css")));
+    assert_eq!(
+        next(&index, &["c/d/e/page.html"]),
+        Some(path("c/d/app.css"))
+    );
+    assert_eq!(
+        next(&index, &["b/page.html", "page.html"]),
+        Some(path("b/app.css"))
+    );
+    index.started(&path("b/app.css"));
+    assert_eq!(next(&index, &["b/page.html"]), Some(path("a/app.css")));
+}
+
+#[test]
+fn class_lists_are_limited_together() {
+    let mut index = index(&[]);
+    let names: Vec<_> = (0..200_000).map(|at| format!("{at:0>900}")).collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    let large = catalog("4.3.5", &names, &[]);
+    extracted(&mut index, "a.css", large.clone());
+    // 取り直したものは、前のものと入れ替わる。
+    assert!(index.has_room(&path("a.css"), &large));
+    assert!(!index.has_room(&path("b.css"), &large));
+    assert!(index.has_room(&path("b.css"), &catalog("4.3.5", &["a"], &[])));
+}

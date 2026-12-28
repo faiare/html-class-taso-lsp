@@ -26,6 +26,8 @@ jobs:
     uses: ./.github/workflows/check.yml
     with:
       macos: true
+      # main の ci.yml で済んでいる。
+      oracle: false
 
   draft:
     needs: check

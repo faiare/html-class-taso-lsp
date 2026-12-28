@@ -4,20 +4,31 @@
 
 mod runtime;
 mod script;
+mod worker;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::styles::{Import, Sheet};
+pub use worker::{Worker, answer_if_asked};
+
+/// 抽出の結果を JSON にしたものの長さの上限。本物の Tailwind では、1 MB ほど。
+const MAX_ANSWER: usize = 16 << 20;
+/// クラスの数の上限。標準のものは、4.3 で約 23,300。
+const MAX_CLASSES: usize = 200_000;
+/// バリアントと、それぞれの値などを、すべて合わせた数の上限。
+const MAX_OTHERS: usize = 300_000;
+/// 1 つの名前の、バイトでの長さの上限。
+const MAX_NAME: usize = 1000;
 
 /// 1 つの入口から抽出した一覧。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     pub version: String,
-    /// Tailwind の並べた順。一覧にない有効なクラス（`p-[3px]` など）もある。
+    /// Tailwind の並べた順。一覧にない有効なクラス（`p-[3px]` など）もある。長すぎた名前は空。
     pub classes: Vec<Box<str>>,
     pub variants: Vec<Variant>,
     /// 抽出に使ったファイル。変わったら抽出し直す。`node_modules` の中は、Tailwind の `package.json` だけ。
@@ -29,8 +40,47 @@ pub struct Catalog {
     pub modifiers: Vec<Modifiers>,
 }
 
+impl Catalog {
+    /// 上限に収まっていれば、長すぎる名前を除いて返す。
+    fn checked(mut self) -> Result<Self, Failure> {
+        let variants = self.variants.iter().map(|variant| 1 + variant.values.len());
+        let modifiers = self.modifiers.iter();
+        let modifiers = modifiers.map(|group| 1 + group.values.len() + group.classes.len());
+        let others = self.files.len() + variants.chain(modifiers).sum::<usize>();
+        if self.classes.len() > MAX_CLASSES || others > MAX_OTHERS {
+            return Err(Failure::too_large());
+        }
+        let is_short = |name: &str| name.len() <= MAX_NAME;
+        // `modifiers` が番号で指すので、数は変えない。
+        for name in self.classes.iter_mut().filter(|name| !is_short(name)) {
+            *name = Box::default();
+        }
+        self.variants.retain(|variant| is_short(&variant.name));
+        let values = self.variants.iter_mut().map(|variant| &mut variant.values);
+        let modifiers = self.modifiers.iter_mut().map(|group| &mut group.values);
+        for values in values.chain(modifiers) {
+            values.retain(|value| is_short(value));
+        }
+        Ok(self)
+    }
+
+    /// 使うメモリの、おおよそのバイト数。
+    #[must_use]
+    pub fn size(&self) -> usize {
+        // `Box` と、確保のときに揃えられる分。
+        let size = |names: &[Box<str>]| names.iter().map(|name| name.len() + 32).sum::<usize>();
+        let variants = self.variants.iter();
+        let variants = variants.map(|variant| 64 + size(&variant.values) + variant.name.len());
+        let modifiers = self.modifiers.iter();
+        let modifiers = modifiers.map(|group| 64 + size(&group.values) + 4 * group.classes.len());
+        let files = self.files.iter();
+        let files = files.map(|file| file.as_os_str().len() + 40);
+        size(&self.classes) + variants.chain(modifiers).chain(files).sum::<usize>()
+    }
+}
+
 /// `bg-red-500/50` の `50` など、`/` の後ろに書ける値の組。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Modifiers {
     pub values: Vec<Box<str>>,
     /// [`Catalog::classes`] での番号。小さい順。
@@ -38,7 +88,7 @@ pub struct Modifiers {
 }
 
 /// `hover:` など、クラスの前に重ねるもの。
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Variant {
     /// `:` を含まない。
@@ -66,12 +116,18 @@ impl Variant {
 }
 
 /// 抽出できない理由。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Failure {
     /// 入口に見えたが、入っている Tailwind の版では使われない。設定が残っているだけの v4 など。
     NotUsed,
     /// Tailwind か設定が動かなかった。記録に残す文。
     Broken(String),
+}
+
+impl Failure {
+    fn too_large() -> Self {
+        Self::Broken("the class list is too large".into())
+    }
 }
 
 impl fmt::Display for Failure {
@@ -185,7 +241,9 @@ fn imported<'a>(
     })
 }
 
-/// 入口 `path` の Tailwind を動かす。時間がかかるので、裏のスレッドで呼ぶ。
+/// 入口 `path` の Tailwind を、このプロセスの中で動かす。
+///
+/// 設定によっては、いつまでも終わらず、プロセスごと落ちることもある。サーバーは [`Worker`] を使う。
 ///
 /// # Errors
 ///
@@ -216,6 +274,9 @@ pub fn extract(path: &Path) -> Result<Catalog, Failure> {
     }
 
     let (written, files) = runtime::run(path).map_err(Failure::Broken)?;
+    if written.len() > MAX_ANSWER {
+        return Err(Failure::too_large());
+    }
     let answer = serde_json::from_str(&written)
         .map_err(|error| Failure::Broken(format!("unreadable class list: {error}")))?;
     let written = match answer {
@@ -223,12 +284,13 @@ pub fn extract(path: &Path) -> Result<Catalog, Failure> {
         Answer::Unused { .. } => return Err(Failure::NotUsed),
         Answer::Failed { failure } => return Err(Failure::Broken(runtime::clarify(&failure))),
     };
-    Ok(Catalog {
+    let catalog = Catalog {
         version: written.version,
         classes: written.classes,
         variants: written.variants,
         files,
         prefix: written.prefix.filter(|prefix| !prefix.is_empty()),
         modifiers: written.modifiers,
-    })
+    };
+    catalog.checked()
 }

@@ -13,6 +13,9 @@ use crate::folders::Folders;
 use crate::styles::{Class, Sheet};
 use crate::tailwind::{self, Catalog, is_config};
 
+/// すべての入口の一覧を合わせた、[`Catalog::size`] の上限。
+const MAX_CATALOGS: usize = 256 << 20;
+
 /// 1 つのファイルの要約。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
@@ -76,6 +79,8 @@ pub struct External {
 pub struct Entry {
     /// 最後に抽出できた一覧。まだ 1 度もできていなければ `None`。
     pub catalog: Option<Arc<Catalog>>,
+    /// `catalog` の [`Catalog::size`]。
+    size: usize,
     /// 変わったら抽出し直すファイル。最後の抽出が失敗したなら、直すと動くかもしれないもの。
     pub files: Arc<[PathBuf]>,
     /// これから抽出するか。
@@ -267,6 +272,30 @@ impl Index {
         is_found
     }
 
+    /// 次に抽出する入口。開いている文書 `opened` に近いものを先にする。
+    #[must_use]
+    pub fn next_entry<'a>(&self, opened: impl Iterator<Item = &'a Path>) -> Option<&Path> {
+        let opened = opened.filter_map(|path| Some((path, self.folder(path)?)));
+        let opened: Vec<_> = opened.collect();
+        let near = |entry: &Path| {
+            let folder = self.folder(entry);
+            let same = opened.iter().filter(|(_, own)| Some(*own) == folder);
+            same.map(|(path, _)| shared(entry, path)).max()
+        };
+        let pending = self.entries().filter(|(_, entry)| entry.is_pending);
+        // 同じ近さなら、名前の順。
+        let next = pending.min_by_key(|(path, _)| Reverse(near(path)));
+        next.map(|(path, _)| path)
+    }
+
+    /// 入口 `path` の一覧を `catalog` にしても、全体が大きすぎないか。
+    #[must_use]
+    pub fn has_room(&self, path: &Path, catalog: &Catalog) -> bool {
+        let others = self.entries.iter().filter(|(entry, _)| ***entry != *path);
+        let others: usize = others.map(|(_, entry)| entry.size).sum();
+        others + catalog.size() <= MAX_CATALOGS
+    }
+
     /// 入口 `path` の抽出を始めた。
     pub fn started(&mut self, path: &Path) {
         if let Some(entry) = self.entries.get_mut(path) {
@@ -288,6 +317,7 @@ impl Index {
             entry.is_running = false;
             entry.files = files.into();
             if catalog.is_some() {
+                entry.size = catalog.as_deref().map_or(0, Catalog::size);
                 entry.catalog = catalog;
             }
         }
@@ -379,6 +409,7 @@ impl Entry {
     fn new() -> Self {
         Self {
             catalog: None,
+            size: 0,
             files: Arc::default(),
             is_pending: true,
             is_running: false,

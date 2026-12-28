@@ -2,6 +2,8 @@ use std::io;
 use std::process::ExitCode;
 
 fn main() -> io::Result<ExitCode> {
+    // 抽出のための子は、起動し直さない。
+    html_class_taso_lsp::tailwind::answer_if_asked();
     #[cfg(target_os = "macos")]
     return_freed_memory();
     html_class_taso_lsp::server::run()

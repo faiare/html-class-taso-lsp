@@ -22,6 +22,8 @@ use crate::text::TextRange;
 const MAX_PARENTS: usize = 128;
 /// 展開した名前の、バイトでの長さの上限。
 const MAX_EXPANDED_NAME: usize = 256;
+/// クラスの、ファイル全体での数の上限。書かれた長さの、何倍ものメモリを使う。
+const MAX_CLASSES: usize = 1 << 18;
 /// 親を写すか展開する回数の、ファイル全体での上限。
 const MAX_EXPANSIONS: usize = 1 << 18;
 
@@ -432,11 +434,8 @@ impl Reader<'_> {
                     if is_named || self.lexer.byte(at) == Some(b'-') {
                         let name = self.lexer.name(at);
                         if let Some(text) = name.text.filter(|_| is_named) {
-                            self.sheet.classes.push(Class {
-                                name: text.into(),
-                                range: TextRange::at(at, name.end - at),
-                                rule,
-                            });
+                            let range = TextRange::at(at, name.end - at);
+                            self.add_class(text.into(), range, rule);
                         }
                         at = name.end;
                     }
@@ -516,6 +515,12 @@ impl Reader<'_> {
         })
     }
 
+    fn add_class(&mut self, name: Box<str>, range: TextRange, rule: TextRange) {
+        if self.sheet.classes.len() < MAX_CLASSES {
+            self.sheet.classes.push(Class { name, range, rule });
+        }
+    }
+
     /// 親のそれぞれに `suffix` を続けた名前を加える。
     fn expand(&mut self, parents: Range<usize>, suffix: &str, range: TextRange, rule: TextRange) {
         for parent in parents {
@@ -526,7 +531,7 @@ impl Reader<'_> {
             self.expansions += 1;
             if parent.len() + suffix.len() <= MAX_EXPANDED_NAME {
                 let name = format!("{parent}{suffix}").into();
-                self.sheet.classes.push(Class { name, range, rule });
+                self.add_class(name, range, rule);
             }
         }
     }

@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::read;
 
-/// 読むファイルの数と、1 つの大きさと、挙げるパスの数の上限。
+/// 読むファイルの数と、1 つの大きさと、挙げるパスの数の上限。書かれたパスの数も、同じ数まで見る。
 const MAX_FILES: usize = 200;
 const MAX_SIZE: usize = 1 << 20;
 const MAX_CAUSES: usize = 4000;
@@ -39,7 +39,7 @@ pub fn causes(entry: &Path) -> Vec<PathBuf> {
     }
     found.insert(entry.to_owned());
     let mut left = vec![entry.to_owned()];
-    let mut count = 0;
+    let (mut count, mut seen) = (0, 0);
     while let Some(path) = left.pop() {
         count += 1;
         if count > MAX_FILES || found.len() > MAX_CAUSES {
@@ -50,6 +50,10 @@ pub fn causes(entry: &Path) -> Vec<PathBuf> {
         };
         let directory = path.parent().unwrap_or(&path);
         for written in mentioned(&source) {
+            seen += 1;
+            if seen > MAX_CAUSES || found.len() > MAX_CAUSES {
+                break;
+            }
             let named = ENDS.map(|end| normal(&directory.join(format!("{written}{end}"))));
             let existing = named.iter().find(|path| path.is_file());
             match existing {
@@ -99,6 +103,18 @@ fn normal(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_written_paths_are_cut() {
+        let name = format!("html-class-taso-lsp-mentions-{}", std::process::id());
+        let entry = std::env::temp_dir().join(name);
+        let written: Vec<_> = (0..100_000).map(|at| format!("'./{at}'")).collect();
+        std::fs::write(&entry, written.join(";")).unwrap();
+        let found = causes(&entry);
+        std::fs::remove_file(&entry).unwrap();
+        assert!(found.len() <= MAX_CAUSES + ENDS.len(), "{}", found.len());
+        assert!(found.contains(&entry));
+    }
 
     #[test]
     fn written_paths_are_found() {

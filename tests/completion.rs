@@ -383,3 +383,41 @@ fn repeated_names_among_many_are_offered_once() {
         assert_eq!(variants, ["c-v:"], "{count}");
     }
 }
+
+/// 選ぶとコードになる名前は、書き換えるか、出さない。
+#[test]
+fn names_do_not_become_code() {
+    let names = [
+        "ok",
+        "x${y}",
+        "x{y}",
+        "x{{y}}",
+        "x@if(y)",
+        "x\u{202e}y",
+        "x\ny",
+    ];
+    let mut index = index(&[]);
+    extracted(&mut index, "app.css", catalog("4.3.5", &names, &[]));
+    let texts = |name: &str, source: &str| {
+        let (found, _) = completed(&index, name, source);
+        let items = found.unwrap().items.into_iter();
+        items.map(|item| item.text).collect::<Vec<_>>()
+    };
+    let plain = ["ok", "x${y}", "x{y}"];
+    assert_eq!(texts("a.html", "<p class=\"$0\">"), ["ok"]);
+    assert_eq!(texts("a.svelte", "<p class=\"$0\">"), ["ok"]);
+    assert_eq!(texts("a.blade.php", "<p class=\"$0\">"), ["ok"]);
+    assert_eq!(texts("a.tsx", "<p className={'$0'}/>"), plain);
+    assert_eq!(
+        texts("a.tsx", "<p className={`$0`}/>"),
+        ["ok", "x\\${y}", "x{y}"]
+    );
+    assert_eq!(
+        texts("a.vue", "<template><p :class=\"`$0`\"/></template>"),
+        ["ok", "x\\${y}", "x{y}"]
+    );
+    assert_eq!(
+        texts("a.vue", "<template><p :class=\"['$0']\"/></template>"),
+        plain
+    );
+}

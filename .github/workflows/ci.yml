@@ -19,6 +19,7 @@ jobs:
     with:
       # 遅いので、プルリクエストでは待たない。main に取り込んだ後に作る。
       macos: ${{ github.event_name != 'pull_request' }}
+      oracle: true
 
   # 混んでいて、待たされることが多い。リリースを止めないように、check.yml に入れない。
   macos:

@@ -716,3 +716,13 @@ fn random_sources_are_read() {
         }
     }
 }
+
+#[test]
+fn the_number_of_classes_is_limited() {
+    for (source, syntax) in [
+        (".a{}".repeat(300_000), Syntax::Css),
+        (format!(".a{{{}}}", "&-b{}".repeat(300_000)), Syntax::Scss),
+    ] {
+        assert_eq!(read(&source, syntax).classes.len(), 1 << 18);
+    }
+}

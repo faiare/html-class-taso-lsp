@@ -39,11 +39,12 @@ use taso_lsp_base::transport::{self, Incoming, Marked, Outgoing};
 use crate::index::Index;
 use crate::language::Language;
 use crate::locale::{Locale, localized};
+use crate::log;
 use crate::page::Page;
 use crate::project::{
     Changes, Extracted, Opened, Update, extract, installed, is_indexed, load, reload,
 };
-use crate::tailwind::Failure;
+use crate::tailwind::{Failure, Worker};
 use query::{Answer, Asked, Client, Document, Query, Snapshot, error};
 
 /// 入れ子の深いファイルでも足りるように、広めに取る。
@@ -85,6 +86,7 @@ enum Event {
 ///
 /// スレッドを作れないとき。
 pub fn run() -> io::Result<ExitCode> {
+    log::record_panics();
     let (events, incoming) = channel();
     let (outgoing, messages) = channel::<Outgoing>();
     let input = events.clone();
@@ -108,6 +110,7 @@ pub fn run() -> io::Result<ExitCode> {
         .map_err(|_| io::Error::other("the main loop panicked"))??;
     // 残りの応答を書き終えてから終わる。相手が先に閉じていれば、書けなくてよい。
     writer.join().ok();
+    log::finish();
     Ok(code)
 }
 
@@ -128,7 +131,7 @@ fn read_messages(input: &mut impl BufRead, events: &Sender<Event>) {
             }
             // 壊れたメッセージは飛ばす。番号も読めないので、応えようがない。
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                eprintln!("skipped an unreadable message: {error}");
+                log::write(&format!("skipped an unreadable message: {error}"));
             }
             Ok(None) | Err(_) => return,
         }
@@ -227,6 +230,7 @@ struct Server {
     background: ThreadPool,
     /// Tailwind の抽出。1 つずつ動かし、メモリを使いすぎない。
     extractor: ThreadPool,
+    worker: Worker,
 
     snapshot: Snapshot,
     /// `snapshot` が変わるたびに増やす（[`Self::snapshot_changed`]）。
@@ -272,6 +276,7 @@ impl Server {
             // 0 は、CPU の数だけ。
             background: pool("background", 0)?,
             extractor: pool("extractor", 1)?,
+            worker: Worker::own()?,
             snapshot: Snapshot {
                 index: Arc::new(Index::new(folders)),
                 documents: Arc::default(),
@@ -474,7 +479,7 @@ impl Server {
     fn notified(&mut self, sent: Notification, marked: &Marked) {
         let method = sent.method.clone();
         if let Err(error) = self.notification(sent, marked) {
-            eprintln!("cannot read {method}: {error}");
+            log::write(&format!("cannot read {method}: {error}"));
         }
     }
 
@@ -782,20 +787,23 @@ impl Server {
         if self.is_extracting || self.shut_down || is_early {
             return;
         }
-        let mut entries = self.snapshot.index.entries();
-        let Some((entry, _)) = entries.find(|(_, entry)| entry.is_pending) else {
+        let documents = self.snapshot.documents.keys();
+        let next = self
+            .snapshot
+            .index
+            .next_entry(documents.map(PathBuf::as_path));
+        let Some(entry) = next.map(Path::to_owned) else {
             self.disturbed = None;
             return;
         };
-        let entry = entry.to_owned();
-        drop(entries);
         // 抽出の間に届いた変更は、終わった後にもう 1 度抽出させる。
         Arc::make_mut(&mut self.snapshot.index).started(&entry);
         self.is_extracting = true;
         self.disturbed = None;
         let events = self.events.clone();
+        let worker = self.worker.clone();
         self.extractor.spawn(move || {
-            let extracted = catch_unwind(AssertUnwindSafe(|| extract(&entry)));
+            let extracted = catch_unwind(AssertUnwindSafe(|| extract(&worker, &entry)));
             let extracted = extracted.unwrap_or_else(|_| Extracted {
                 result: Err(Failure::Broken("the extraction panicked".into())),
                 files: vec![entry.clone()],
@@ -805,15 +813,23 @@ impl Server {
     }
 
     fn extracted(&mut self, entry: &Path, Extracted { result, files }: Extracted) {
+        let index = &self.snapshot.index;
+        let result = result.and_then(|catalog| {
+            let has_room = index.has_room(entry, &catalog);
+            let cause = "the class lists of all entries together are too large";
+            has_room
+                .then_some(catalog)
+                .ok_or_else(|| Failure::Broken(cause.into()))
+        });
         let shown = entry.display();
-        match &result {
-            Ok(catalog) => eprintln!(
+        log::write(&match &result {
+            Ok(catalog) => format!(
                 "read {} classes of Tailwind CSS {} from {shown}",
                 catalog.classes.len(),
                 catalog.version
             ),
-            Err(failure) => eprintln!("cannot use {shown}: {failure}"),
-        }
+            Err(failure) => format!("cannot use {shown}: {failure}"),
+        });
         self.is_extracting = false;
         let index = Arc::make_mut(&mut self.snapshot.index);
         index.extracted(entry, result.ok().map(Arc::new), files);

@@ -21,6 +21,18 @@ pub struct Catalog {
     pub variants: Vec<Variant>,
     /// 抽出に使ったファイル。変わったら抽出し直す。`node_modules` の中は、Tailwind の `package.json` だけ。
     pub files: Vec<PathBuf>,
+    /// v4 の `prefix(tw)` の `tw`。`classes` の名前には付いていない。v3 の `prefix` は名前に付いているので `None`。
+    pub prefix: Option<Box<str>>,
+    /// `/` の後ろに書ける値。同じ値の組を取るクラスを、1 つにまとめる。
+    pub modifiers: Vec<Modifiers>,
+}
+
+/// `bg-red-500/50` の `50` など、`/` の後ろに書ける値の組。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Modifiers {
+    pub values: Vec<Box<str>>,
+    /// [`Catalog::classes`] での番号。小さい順。
+    pub classes: Vec<u32>,
 }
 
 /// `hover:` など、クラスの前に重ねるもの。
@@ -99,6 +111,8 @@ pub fn extract(path: &Path) -> Result<Catalog, Failure> {
         is_entry: bool,
         classes: Vec<Box<str>>,
         variants: Vec<Variant>,
+        prefix: Option<Box<str>>,
+        modifiers: Vec<Modifiers>,
     }
 
     let (written, files) = runtime::run(path).map_err(Failure::Broken)?;
@@ -112,5 +126,7 @@ pub fn extract(path: &Path) -> Result<Catalog, Failure> {
         classes: written.classes,
         variants: written.variants,
         files,
+        prefix: written.prefix.filter(|prefix| !prefix.is_empty()),
+        modifiers: written.modifiers,
     })
 }

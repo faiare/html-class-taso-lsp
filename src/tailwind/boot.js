@@ -54,12 +54,12 @@ const imp = async f => { const m = isEsm(f) ? await import(f) : load(f); let r =
 const req = mk(__entry);
 const version = req('tailwindcss/package.json').version;
 const major = parseInt(version, 10), isConfig = !__entry.endsWith('.css');
-if (major < 3 || (major === 3) !== isConfig) return JSON.stringify({ version, classes: [], variants: [], isEntry: false });
-let list, variants;
+if (major < 3 || (major === 3) !== isConfig) return JSON.stringify({ version, classes: [], variants: [], modifiers: [], isEntry: false });
+let list, variants, prefix = null;
 if (isConfig) {
   const { createContext } = req('tailwindcss/lib/lib/setupContextUtils');
   const context = createContext(req('tailwindcss/resolveConfig')(await imp(__entry)));
-  list = context.getClassList();
+  list = context.getClassList({ includeMetadata: true });
   variants = context.getVariants?.() ?? [];
 } else {
   const system = await load(find('tailwindcss', cwd)).__unstable__loadDesignSystem(__read(__entry), {
@@ -69,10 +69,15 @@ if (isConfig) {
   });
   list = system.getClassList();
   variants = system.getVariants();
+  prefix = system.theme.prefix ?? null;
 }
+const modifiers = new Map();
+list.forEach((x, i) => { const values = Array.isArray(x) && x[1]?.modifiers; if (!values?.length) return; const key = values.join(' '); if (!modifiers.has(key)) modifiers.set(key, { values: values.map(String), classes: [] }); modifiers.get(key).classes.push(i) });
 return JSON.stringify({
   version,
   isEntry: true,
+  prefix,
+  modifiers: [...modifiers.values()],
   classes: list.map(x => Array.isArray(x) ? x[0] : x),
   variants: variants.map(v => ({ name: v.name, isArbitrary: !!v.isArbitrary, hasDash: v.hasDash !== false, values: (v.values ?? []).map(String) })),
 });

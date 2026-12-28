@@ -14,6 +14,9 @@ python3 -I tools/dist/licenses.py --check
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 separator=$'\x1f'
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~${separator}--remap-path-prefix=$cargo_home=cargo${separator}--remap-path-prefix=$PWD=."
+# QuickJS（C）の `assert` にも、ソースのパスが入る。後に書いたものが優先される。
+export CC_SHELL_ESCAPED_FLAGS=1
+export CFLAGS="'-ffile-prefix-map=$HOME=~' '-ffile-prefix-map=$cargo_home=cargo' '-ffile-prefix-map=$PWD=.'"
 # 対応する最低の macOS。
 export MACOSX_DEPLOYMENT_TARGET=11.0
 cargo build --locked --profile dist --target "$target" --bin html-class-taso-lsp

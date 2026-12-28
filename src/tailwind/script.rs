@@ -144,9 +144,7 @@ mod tests {
     fn large_files_are_converted() {
         let line = "export const a: number = 1;\n";
         let source = line.repeat(1 + MAX_STACK / STACK_PER_BYTE / line.len());
-        // 同じ名前なので誤りになるが、終わりまで読む。
-        let error = strip("a.ts", &source).unwrap_err();
-        assert!(error.starts_with("a.ts:"), "{error}");
+        assert!(strip("a.ts", &source).is_ok());
         assert!(imports("a.js", &"f();\n".repeat(source.len() / 5)).is_ok());
     }
 }

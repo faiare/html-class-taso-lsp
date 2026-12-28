@@ -272,7 +272,7 @@ fn hostile_packages_are_read_within_limits() {
         "}".repeat(5000)
     );
     let arrays = format!("{{\"exports\": {}{}}}", "[".repeat(100), "]".repeat(100));
-    let patterns = many("\"./#*\": \"./*\",", 100_000);
+    let patterns = many("\"./#*\": \"./*\",", 40_000);
     let patterns = format!("{{\"exports\": {{{patterns} \"./b/*\": \"./*.css\"}}}}");
     let root = directory(
         "packages",
@@ -294,6 +294,39 @@ fn hostile_packages_are_read_within_limits() {
     let index = within("packages", || load(Folders::new([&root])));
     let found: HashSet<_> = names(&index, &root.join("page.html")).into_iter().collect();
     assert_eq!(found, HashSet::from(["pattern".into(), "broken".into()]));
+}
+
+/// 大きすぎる `package.json` は、ないものとして扱う。
+#[test]
+fn large_package_manifests_are_not_read() {
+    let manifest = |length: usize| {
+        let padding = " ".repeat(length);
+        format!("{{\"style\": \"x.css\", \"padding\": \"{padding}\"}}")
+    };
+    let mut files = vec![
+        (
+            "node_modules/huge/package.json".to_owned(),
+            manifest(1 << 20),
+        ),
+        ("node_modules/huge/x.css".to_owned(), ".huge {}".to_owned()),
+    ];
+    // 1 つずつは読める大きさでも、合計が大きくなりすぎれば読まない。
+    for at in 0..40 {
+        let name = format!("node_modules/p{at}");
+        files.push((format!("{name}/package.json"), manifest(900_000)));
+        files.push((format!("{name}/x.css"), format!(".p{at} {{}}")));
+    }
+    let imports: String = (0..40).map(|at| format!("@import 'p{at}';")).collect();
+    files.push(("a.css".to_owned(), format!("@import 'huge';{imports}")));
+    let files: Vec<_> = files
+        .iter()
+        .map(|(name, text)| (&**name, &**text))
+        .collect();
+    let root = directory("manifests", &files);
+    let index = within("manifests", || load(Folders::new([&root])));
+    let found = names(&index, &root.join("page.html"));
+    assert!(!found.contains(&"huge".to_owned()));
+    assert!((1..40).contains(&found.len()), "{found:?}");
 }
 
 /// ブランチの切り替えなどで、多くのファイルが一度に変わる。

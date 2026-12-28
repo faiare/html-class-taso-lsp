@@ -481,7 +481,7 @@ mod tests {
     fn system_files_are_not_read() {
         let config = "const fs = require('fs');
             const paths = ['/dev/null', '/dev', '/proc/self/environ', '/sys', __dirname + '/link'];
-            const seen = paths.filter(path => fs.existsSync(path) || fs.realpathSync(path) !== path);
+            const seen = paths.filter(path => fs.existsSync(path) || fs.statSync(path, { throwIfNoEntry: false }));
             throw new Error('seen: ' + JSON.stringify(seen));";
         let entry = project("system", config);
         std::os::unix::fs::symlink("/dev", entry.with_file_name("link")).unwrap();

@@ -96,3 +96,42 @@ pub fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, text).unwrap();
 }
+
+/// 設定の `classes` をそのまま返す、偽の Tailwind。設定が `//ts` で始まれば TypeScript。
+pub fn configured(name: &str, config: &str) -> PathBuf {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("worker")
+        .join(name);
+    fs::remove_dir_all(&root).ok();
+    let home = root.join("node_modules/tailwindcss");
+    fs::create_dir_all(home.join("lib/lib")).unwrap();
+    let package = r#"{ "name": "tailwindcss", "version": "3.0.0" }"#;
+    fs::write(home.join("package.json"), package).unwrap();
+    fs::write(home.join("resolveConfig.js"), "module.exports = x => x").unwrap();
+    let context = "exports.createContext = config => ({ getClassList: () => config.classes, getVariants: () => [{ name: 'hover', values: ['a'] }] })";
+    fs::write(home.join("lib/lib/setupContextUtils.js"), context).unwrap();
+    let is_typed = config.starts_with("//ts");
+    let entry = root.join(if is_typed {
+        "tailwind.config.ts"
+    } else {
+        "tailwind.config.js"
+    });
+    fs::write(&entry, config).unwrap();
+    entry
+}
+
+/// 途中の ESM の見張りを外し、処理系の `assert` に当てる設定。
+pub const CRASH: [(&str, &str); 3] = [
+    (
+        "tailwind.config.js",
+        r#"const has=Set.prototype.has; Set.prototype.has=function(x){return String(x).endsWith('.mjs')?false:has.call(this,x)};require('./a.mjs'); module.exports={}"#,
+    ),
+    (
+        "a.mjs",
+        r#"import {createRequire} from 'module'; const r=createRequire(import.meta.url)('./b.mjs'); export const x=1; export const z=r.y();"#,
+    ),
+    (
+        "b.mjs",
+        r#"import {x} from './a.mjs'; export const y=()=>x;"#,
+    ),
+];

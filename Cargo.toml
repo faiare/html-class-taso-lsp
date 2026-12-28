@@ -29,9 +29,9 @@ taso-lsp-base = { git = "https://github.com/faiare/taso-lsp-base", tag = "v0.2.0
 rquickjs = { version = "0.15", features = ["loader"] }
 # TypeScript の設定とプラグインの変換。0.x なので版を固定し、上げるときは Node.js の結果と照合する。
 oxc_allocator = "=0.165.1"
-oxc_codegen = "=0.165.1"
+oxc_codegen = { version = "=0.165.1", default-features = false }
 oxc_diagnostics = "=0.165.1"
-oxc_parser = "=0.165.1"
+oxc_parser = { version = "=0.165.1", default-features = false }
 oxc_semantic = "=0.165.1"
 oxc_span = "=0.165.1"
 oxc_transformer = "=0.165.1"
@@ -49,6 +49,29 @@ opt-level = 3
 
 [profile.release]
 lto = "thin"
+
+# oxc は、Tailwind の設定などを読むときにしか動かない。小さくしても抽出の命令数は変わらず、実行ファイルが
+# 3 割ほど小さくなる。`dist` も継ぐ。並びが `Cargo.lock` と合うかは、`tests/manifest.rs` が確かめる。
+[profile.release.package]
+oxc-browserslist = { opt-level = "z" }
+oxc_allocator = { opt-level = "z" }
+oxc_ast = { opt-level = "z" }
+oxc_ast_visit = { opt-level = "z" }
+oxc_codegen = { opt-level = "z" }
+oxc_compat = { opt-level = "z" }
+oxc_data_structures = { opt-level = "z" }
+oxc_diagnostics = { opt-level = "z" }
+oxc_ecmascript = { opt-level = "z" }
+oxc_estree = { opt-level = "z" }
+oxc_index = { opt-level = "z" }
+oxc_parser = { opt-level = "z" }
+oxc_regular_expression = { opt-level = "z" }
+oxc_semantic = { opt-level = "z" }
+oxc_span = { opt-level = "z" }
+oxc_str = { opt-level = "z" }
+oxc_syntax = { opt-level = "z" }
+oxc_transformer = { opt-level = "z" }
+oxc_traverse = { opt-level = "z" }
 
 # 配布と計測に使う。
 [profile.dist]

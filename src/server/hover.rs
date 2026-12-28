@@ -6,6 +6,9 @@ use lsp_types::Position;
 use serde_json::{Value, json};
 
 use super::query::{Client, Snapshot};
+use crate::hover::Rule;
+use crate::language::Syntax;
+use crate::locale::localized;
 
 pub fn answer(snapshot: &Snapshot, path: &Path, position: Position, client: Client) -> Value {
     let Some(page) = snapshot.page(path) else {
@@ -16,22 +19,35 @@ pub fn answer(snapshot: &Snapshot, path: &Path, position: Position, client: Clie
     let Some(hover) = crate::hover::hover(&snapshot.index, path, &page, offset, text) else {
         return Value::Null;
     };
-    let rules = hover.rules.iter();
-    let (kind, value) = if client.markdown {
-        let blocks: Vec<_> = rules.map(|rule| fenced(rule)).collect();
-        ("markdown", blocks.join("\n\n"))
+    let omitted = hover.omitted;
+    let omitted = (omitted > 0).then(|| {
+        localized!(
+            client.locale,
+            "{omitted} more not shown",
+            "ほかに {omitted} か所"
+        )
+    });
+    let rules = hover.rules.into_iter();
+    let (kind, blocks): (_, Vec<String>) = if client.markdown {
+        ("markdown", rules.map(|rule| fenced(&rule)).collect())
     } else {
-        ("plaintext", hover.rules.join("\n\n"))
+        ("plaintext", rules.map(|rule| rule.text).collect())
     };
+    let blocks: Vec<String> = blocks.into_iter().chain(omitted).collect();
     json!({
-        "contents": { "kind": kind, "value": value },
+        "contents": { "kind": kind, "value": blocks.join("\n\n") },
         "range": client.encoding.range(page.source.as_bytes(), hover.range),
     })
 }
 
-/// `rule` の中のどの `` ` `` の並びよりも長い囲みで、囲んだもの。
-fn fenced(rule: &str) -> String {
-    let runs = rule.split(|character| character != '`').map(str::len);
+/// 中のどの `` ` `` の並びよりも長い囲みで、囲んだもの。
+fn fenced(Rule { syntax, text }: &Rule) -> String {
+    let runs = text.split(|character| character != '`').map(str::len);
     let fence = "`".repeat(runs.max().unwrap_or_default().max(2) + 1);
-    format!("{fence}css\n{rule}\n{fence}")
+    let language = match syntax {
+        Syntax::Css => "css",
+        Syntax::Scss => "scss",
+        Syntax::Less => "less",
+    };
+    format!("{fence}{language}\n{text}\n{fence}")
 }

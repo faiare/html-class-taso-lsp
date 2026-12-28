@@ -12,8 +12,30 @@ language servers for HTML, TypeScript, Vue and so on, and answers nothing outsid
 ## Features
 
 - Completion of the classes in the stylesheets of the workspace
-- Completion of Tailwind CSS classes and variants, for Tailwind CSS 3.0 and later
+- Completion of Tailwind CSS classes and variants, for Tailwind CSS 3.0 and later. It works after
+  variants (`md:hover:`), an important mark (`!`), a prefix, and `/` for modifiers such as
+  `bg-red-500/50`
 - Hover and go to definition for the classes in stylesheets
+
+Matches at the beginning of a name come first, then matches in the middle. A list holds at most 200
+items; clients ask again as you type.
+
+## Stylesheets
+
+The server reads the `.css`, `.scss` and `.less` files of the workspace, except in directories for
+dependencies and build output (`node_modules`, `vendor`, `target`, `build`, `coverage`, `dist`,
+`out`, and names that begin with `.`). CSS Modules (`*.module.*`) are left out. In a workspace with
+several folders, a document uses the files of its own folder.
+
+Files outside that set are read when a stylesheet reaches them through `@import`, `@use` or
+`@forward`: relative paths, and packages in `node_modules` (`bootstrap/scss/bootstrap`, `~package`,
+`pkg:package`, and the `exports`, `sass`, `less`, `style` and `main` fields of `package.json`).
+These are not followed:
+
+- Aliases defined by build tools, such as `@/styles/a.css`, and URLs
+- Imports in a `<style>` element, and stylesheets imported by JavaScript
+
+At most 2,000 such files, 64 MB in total, are read.
 
 ## Tailwind CSS
 
@@ -22,10 +44,17 @@ installed in the project, together with the project's configuration and plugins,
 JavaScript engine ([QuickJS](https://github.com/quickjs-ng/quickjs)). The list therefore matches the
 installed version and the project's theme.
 
-- With version 4, the server starts from each `.css` file that imports `tailwindcss`.
+- With version 4, the server starts from each `.css` file that imports `tailwindcss`, directly or
+  through other stylesheets and packages. A file that another stylesheet imports is read only as a
+  part of that stylesheet.
 - With version 3, it starts from each `tailwind.config.{js,cjs,mjs,ts,cts,mts}`.
 - When there are several, a document uses the one nearest to it.
 - Without an installed `tailwindcss` package, only the classes in stylesheets are completed.
+
+The list is made in the background, from the saved files. It is made again when the entry, a file it
+uses, or the installed packages change, which requires a client that supports
+`workspace/didChangeWatchedFiles` with dynamic registration. With other clients, saving the entry in
+the editor is enough for changes in the entry itself. If it fails, the previous list stays in use.
 
 Opening a project runs its Tailwind configuration, as building the project does. The code can read
 files, but it has no means to write files, use the network or start other programs.
@@ -74,6 +103,15 @@ cargo clippy --all-targets -- -D warnings
 ```
 
 The server tests check every message against the official LSP 3.18 meta model.
+
+`tools/fuzz/fuzz.py` drives the server with random edits and requests, and checks that every request
+is answered correctly and that the answers do not depend on the order of the edits. It needs a
+release build and Python 3.9 or later.
+
+```sh
+cargo build --release
+python3 -I tools/fuzz/fuzz.py
+```
 
 ## License
 

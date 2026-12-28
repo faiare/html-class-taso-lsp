@@ -38,6 +38,17 @@ impl Encoding {
         self.0.range(source, bytes(range))
     }
 
+    /// 1 つのソースの、多くの範囲をまとめて変換する。
+    pub fn positions(
+        self,
+        source: &[u8],
+        ranges: impl IntoIterator<Item = TextRange>,
+    ) -> Positions {
+        let ends = ranges.into_iter().map(bytes);
+        let ends = ends.flat_map(|range| [range.start, range.end]);
+        Positions(base::Positions::new(self.0, source, ends))
+    }
+
     /// `didChange` の変更を、順に当てる。`marked` は、その知らせと一緒に読んだもの。
     pub fn apply(
         self,
@@ -46,6 +57,15 @@ impl Encoding {
         marked: &Marked,
     ) {
         text.apply(self.0, changes, marked);
+    }
+}
+
+/// [`Encoding::positions`] に渡した範囲の、変換したもの。
+pub struct Positions(base::Positions);
+
+impl Positions {
+    pub fn range(&self, range: TextRange) -> Range {
+        self.0.range(bytes(range))
     }
 }
 

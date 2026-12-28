@@ -1,11 +1,15 @@
 //! クラスの宣言されている所。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::index::Index;
 use crate::page::Page;
 use crate::styles::Class;
 use crate::text::TextRange;
+
+/// 挙げる宣言の数の上限。
+const MAX_PLACES: usize = 100;
 
 /// 宣言の 1 つ。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,8 +26,11 @@ pub struct Place {
 pub struct Pointed {
     /// `class` の値の中の、書かれた範囲。
     pub range: TextRange,
-    /// 同じファイルの `<style>` のものが先。
+    /// 同じファイルの `<style>` のもの、近くのファイルのもの、読み込まれているだけのファイルのものの順。
+    /// 1 つの規則に何度も現れるものは、初めの 1 つだけ。
     pub places: Vec<Place>,
+    /// [`MAX_PLACES`] を超えて、挙げなかった数。
+    pub omitted: usize,
 }
 
 /// カーソル `offset` のクラスの宣言。クラス名の上でないか、宣言がなければ `None`。
@@ -32,19 +39,30 @@ pub fn declarations(index: &Index, path: &Path, page: &Page, offset: u32) -> Opt
     let list = page.list_at(offset)?;
     let words = list.words(&page.source);
     let word = words.into_iter().find(|word| word.range.touches(offset))?;
-    let place = |path: &Path, class: &Class| Place {
-        path: path.to_owned(),
-        range: class.range,
-        rule: class.rule,
-    };
     let is_same = |class: &Class| *class.name == *word.name;
-    let own = page.own_classes().iter().filter(|class| is_same(class));
-    let own = own.map(|class| place(path, class));
-    let shared = index.classes(path).filter(|found| is_same(found.class));
-    let shared = shared.map(|found| place(found.path, found.class));
-    let places: Vec<_> = own.chain(shared).collect();
+    let own = page.own_classes().iter().map(|class| (path, class));
+    let shared = index.classes(path).map(|found| (found.path, found.class));
+    let mut rules = HashSet::new();
+    let found = own
+        .chain(shared)
+        .filter(|(_, class)| is_same(class))
+        .filter(|(path, class)| rules.insert((*path, class.rule)));
+    let mut places = Vec::new();
+    let mut omitted = 0;
+    for (path, class) in found {
+        if places.len() == MAX_PLACES {
+            omitted += 1;
+            continue;
+        }
+        places.push(Place {
+            path: path.to_owned(),
+            range: class.range,
+            rule: class.rule,
+        });
+    }
     (!places.is_empty()).then_some(Pointed {
         range: word.range,
         places,
+        omitted,
     })
 }

@@ -502,7 +502,9 @@ fn entries_are_the_stylesheets_that_nothing_imports() {
             .iter()
             .map(|(path, text)| (Path::new(path), read(text)))
             .collect();
-        let found = entries(sheets.iter().map(|(path, sheet)| (*path, sheet)));
+        let found = entries(sheets.iter().map(|(path, sheet)| (*path, sheet)), |_, _| {
+            None
+        });
         found
             .iter()
             .map(|path| path.to_str().unwrap().replace('\\', "/"))

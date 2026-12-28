@@ -9,7 +9,7 @@ use super::query::{Client, Snapshot};
 use crate::completion::{ItemKind, complete};
 
 /// 打つと候補を開く文字。名前の文字では、相手が自分で開く。
-const TRIGGERS: [&str; 7] = ["\"", "'", "`", " ", ":", "-", "."];
+const TRIGGERS: [&str; 9] = ["\"", "'", "`", " ", ":", "-", ".", "/", "!"];
 
 pub fn options() -> Value {
     json!({ "triggerCharacters": TRIGGERS })
@@ -31,13 +31,22 @@ pub fn answer(snapshot: &Snapshot, path: &Path, position: Position, client: Clie
             ItemKind::Utility => CompletionItemKind::VALUE,
             ItemKind::Variant => CompletionItemKind::MODULE,
         };
-        json!({
+        let mut shown = json!({
             "label": item.label,
             "kind": kind,
             "sortText": format!("{order:04}"),
-            "filterText": item.text,
             "textEdit": { "range": range, "newText": item.text },
-        })
+        });
+        // 省けば、相手は `label` で絞り込む。
+        if item.text != item.label {
+            shown["filterText"] = item.text.into();
+        }
+        if client.label_details {
+            shown["labelDetails"] = json!({ "description": item.origin });
+        } else {
+            shown["detail"] = item.origin.into();
+        }
+        shown
     });
     let items: Vec<Value> = items.collect();
     json!({ "isIncomplete": found.is_incomplete, "items": items })

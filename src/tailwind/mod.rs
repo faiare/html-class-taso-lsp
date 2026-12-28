@@ -105,9 +105,14 @@ fn is_tailwind(import: &Import) -> bool {
 /// `files` のうちの、抽出の入口。v3 の設定と、Tailwind を読み込むスタイルシート。
 ///
 /// Tailwind を読み込むスタイルシートが、ほかから `@import` で読み込まれていれば、読み込む側だけを入口に
-/// する。テーマの続きは、たいてい読み込む側に書かれている。たどれるのは相対の指定だけ。
+/// する。テーマの続きは、たいてい読み込む側に書かれている。
+///
+/// `link` は、書かれた `@import` の指す先。分からなければ `None` で、相対の指定だけをたどる。
 #[must_use]
-pub fn entries<'a>(files: impl IntoIterator<Item = (&'a Path, &'a Sheet)>) -> BTreeSet<&'a Path> {
+pub fn entries<'a>(
+    files: impl IntoIterator<Item = (&'a Path, &'a Sheet)>,
+    link: impl Fn(&Path, &Import) -> Option<&'a Path>,
+) -> BTreeSet<&'a Path> {
     let mut found = BTreeSet::new();
     let mut sheets = BTreeMap::new();
     for (path, sheet) in files {
@@ -120,7 +125,9 @@ pub fn entries<'a>(files: impl IntoIterator<Item = (&'a Path, &'a Sheet)>) -> BT
     let mut above: BTreeMap<&Path, Vec<&Path>> = BTreeMap::new();
     for (path, sheet) in &sheets {
         for import in &sheet.imports {
-            if let Some(target) = imported(path, import, &sheets).filter(|target| target != path) {
+            let target = link(path, import).filter(|target| sheets.contains_key(target));
+            let target = target.or_else(|| imported(path, import, &sheets));
+            if let Some(target) = target.filter(|target| target != path) {
                 above.entry(target).or_default().push(path);
             }
         }

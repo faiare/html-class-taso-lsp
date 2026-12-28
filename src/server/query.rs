@@ -4,7 +4,6 @@
 //! `capabilities.rs` で知らせる。答えの中身は、機能ごとのファイルに書く。
 
 use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +30,7 @@ pub struct Document {
     /// 相手の付けた版。
     pub version: i32,
     /// `page` の読んだ内容と、その中の片側だけの文字。編集は、これに当てる。
-    pub text: Text,
+    pub text: Arc<Text>,
     pub page: Arc<Page>,
 }
 
@@ -73,16 +72,10 @@ impl Snapshot {
 
     /// 開いている文書の、クラス名を書く位置か。
     fn is_inside(&self, path: &Path, position: Position, encoding: Encoding) -> bool {
-        let Some(document) = self.documents.get(path) else {
-            return false;
-        };
-        let page = &document.page;
-        // メインループで動くので、読み取りが落ちても、サーバーを続ける。
-        let is_inside = || {
+        self.page(path).is_some_and(|page| {
             let offset = encoding.at(&page.source, position);
             page.list_at(offset).is_some()
-        };
-        catch_unwind(AssertUnwindSafe(is_inside)).unwrap_or_default()
+        })
     }
 }
 
@@ -96,6 +89,16 @@ pub struct Client {
     pub definition_links: bool,
     /// ホバーを Markdown で受け取る。
     pub markdown: bool,
+    /// 補完の候補の右に、何のクラスかを見せられる。
+    pub label_details: bool,
+}
+
+impl Kind {
+    fn position(self) -> Position {
+        let (Self::Completion(position) | Self::Definition(position) | Self::Hover(position)) =
+            self;
+        position
+    }
 }
 
 impl Client {
@@ -109,6 +112,7 @@ impl Client {
             definition_links: document["definition"]["linkSupport"] == true,
             // 形式は、相手の望む順に並んでいる。
             markdown: document["hover"]["contentFormat"][0] == "markdown",
+            label_details: document["completion"]["completionItem"]["labelDetailsSupport"] == true,
         }
     }
 }
@@ -148,7 +152,6 @@ pub fn read(
     method: &str,
     params: Value,
     snapshot: &Snapshot,
-    encoding: Encoding,
 ) -> Option<Result<Asked, ResponseError>> {
     let kind = match method {
         Completion::METHOD => Kind::Completion,
@@ -161,13 +164,11 @@ pub fn read(
         Ok(params) => params,
         Err(cause) => return Some(Err(error(ErrorCode::InvalidParams, &cause.to_string()))),
     };
-    let position = params.position;
-    // ほかの言語サーバーと一緒に使われるので、クラス名の外では、索引ができるまで待たせない。
     let path = snapshot.path(&params.text_document.uri);
-    let path = path.filter(|path| snapshot.is_inside(path, position, encoding));
+    let path = path.filter(|path| snapshot.documents.contains_key(path));
     Some(Ok(match path {
         Some(path) => Asked::Query(Query {
-            kind: kind(position),
+            kind: kind(params.position),
             path,
         }),
         None => Asked::Known(Value::Null),
@@ -186,11 +187,24 @@ pub fn error(code: ErrorCode, message: &str) -> ResponseError {
 pub struct Answer(pub String);
 
 impl Query {
-    /// 答えを作る。`cancelled` が立っていれば、答えは捨てられるので、作らない。
-    pub fn answer(&self, snapshot: &Snapshot, client: Client, cancelled: &AtomicBool) -> Answer {
+    /// 答えを作る。索引が要るのに `has_index` でなければ `None`。
+    ///
+    /// `cancelled` が立っていれば、答えは捨てられるので、作らない。
+    pub fn answer(
+        &self,
+        snapshot: &Snapshot,
+        client: Client,
+        has_index: bool,
+        cancelled: &AtomicBool,
+    ) -> Option<Answer> {
         let path = &self.path;
-        let found = if cancelled.load(Ordering::Relaxed) {
+        let is_cancelled = cancelled.load(Ordering::Relaxed);
+        let found = if is_cancelled
+            || !snapshot.is_inside(path, self.kind.position(), client.encoding)
+        {
             Value::Null
+        } else if !has_index {
+            return None;
         } else {
             match self.kind {
                 Kind::Completion(position) => completion::answer(snapshot, path, position, client),
@@ -198,6 +212,6 @@ impl Query {
                 Kind::Hover(position) => hover::answer(snapshot, path, position, client),
             }
         };
-        Answer(found.to_string())
+        Some(Answer(found.to_string()))
     }
 }

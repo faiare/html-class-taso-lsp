@@ -312,3 +312,74 @@ fn only_writable_names_are_offered_without_quotes() {
         assert_eq!(labels, expected, "{source}");
     }
 }
+
+/// `c-0` から `c-{count - 1}` までを、ばらばらの順に宣言するスタイルシート。`count` は 7 の倍数でない。
+fn scattered(count: usize) -> String {
+    let numbers = (1..=count).map(|at| at * 7 % count);
+    numbers
+        .map(|number| format!(".c-{number} {{}}\n"))
+        .collect()
+}
+
+/// 候補が多いと、途中で絞りながら集める。すべてを並べてから切ったものと、同じになる。
+#[test]
+fn many_candidates_are_cut_after_sorting() {
+    // 200 は一度に返す数、800 は途中で絞る数。
+    for count in [199, 200, 201, 799, 800, 801, 1600, 5000] {
+        let index = index(&[("a.css", &scattered(count))]);
+        for value in ["$0", "c$0", "C-$0", "-$0"] {
+            let source = format!("<p class=\"{value}\">");
+            let found = completed(&index, "page.html", &source).0.unwrap();
+            let labels: Vec<_> = found.items.into_iter().map(|item| item.label).collect();
+            let expected = (0..count.min(MAX_ITEMS)).map(|number| format!("c-{number}"));
+            assert_eq!(labels, expected.collect::<Vec<_>>(), "{count} {value}");
+            assert_eq!(found.is_incomplete, count > MAX_ITEMS, "{count} {value}");
+        }
+    }
+}
+
+/// 絞った後に現れた、よりよく合うものも残る。
+#[test]
+fn a_better_match_is_kept_after_many_others() {
+    let source = format!("{}.c {{}} .xc {{}}", scattered(5000));
+    let index = index(&[("a.css", &source)]);
+    let found = labels(&index, "c$0");
+    assert_eq!(found.len(), MAX_ITEMS);
+    assert_eq!(found[..3], ["c", "c-0", "c-1"]);
+    assert!(!found.contains(&"xc".to_owned()));
+}
+
+/// 同じ名前は、多くても、近くのファイルのものだけを 1 度だけ出す。もう書かれたものは出さない。
+#[test]
+fn repeated_names_among_many_are_offered_once() {
+    for (count, is_incomplete) in [(150, false), (1000, true)] {
+        let sheet = scattered(count);
+        let mut index = index(&[("far/a.css", &sheet), ("near/b.css", &sheet)]);
+        let utilities: Vec<String> = (0..count).rev().map(|at| format!("c-{at}")).collect();
+        let mut utilities: Vec<&str> = utilities.iter().map(String::as_str).collect();
+        utilities.push("c-0a");
+        extracted(
+            &mut index,
+            "app.css",
+            catalog("4.3.5", &utilities, &["c-v"]),
+        );
+
+        let source = "<p class=\"c-3 $0\">";
+        let found = completed(&index, "near/page.html", source).0.unwrap();
+        assert_eq!(found.is_incomplete, is_incomplete, "{count}");
+        let of = |kind: ItemKind| {
+            let items = found.items.iter().filter(move |item| item.kind == kind);
+            items.map(|item| (item.label.clone(), item.origin.clone()))
+        };
+        let shown = if is_incomplete { MAX_ITEMS } else { count };
+        let numbers = (0..count).filter(|number| *number != 3);
+        let expected = numbers.map(|number| (format!("c-{number}"), "near/b.css".to_owned()));
+        let expected: Vec<_> = expected.take(shown - 1).collect();
+        assert_eq!(of(ItemKind::Class).collect::<Vec<_>>(), expected, "{count}");
+        // 絞られなければ、Tailwind にだけあるものも出る。
+        let own: Vec<_> = of(ItemKind::Utility).map(|(label, _)| label).collect();
+        assert_eq!(own == ["c-0a"], !is_incomplete, "{own:?}");
+        let variants: Vec<_> = of(ItemKind::Variant).map(|(label, _)| label).collect();
+        assert_eq!(variants, ["c-v:"], "{count}");
+    }
+}

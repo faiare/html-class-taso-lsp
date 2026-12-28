@@ -93,37 +93,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ================================================================================
-base64-simd 0.8.0
-  https://github.com/Nugine/simd
-  License: MIT
-vsimd 0.8.0
-  https://github.com/Nugine/simd
-  License: MIT
-================================================================================
-
-MIT License
-
-Copyright (c) 2021 Nugine
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-================================================================================
 bitflags 1.3.2
   https://github.com/bitflags/bitflags
   License: MIT/Apache-2.0
@@ -1083,100 +1052,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ================================================================================
-escape-simd 0.1.1
-  https://github.com/napi-rs/escape-simd
-  License: MIT AND Apache-2.0
-json-escape-simd 3.1.3
-  https://github.com/napi-rs/escape-simd
-  License: MIT
-================================================================================
-
-MIT License
-
-Copyright (c) 2024-2026 LongYinan and contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-escape-simd licensing and attribution
-====================================
-
-Original contributions to this project are licensed under the MIT license in
-LICENSE. Portions derived from sonic-rs and sonic-simd remain licensed under
-Apache-2.0, reproduced in LICENSE-APACHE. The MIT license does not replace the
-Apache-2.0 terms for those portions. The escape-simd package therefore declares
-"MIT AND Apache-2.0", not a choice between the two licenses.
-
-The json-escape-simd and html-escape-simd facade source files are MIT-licensed.
-Their escape-simd dependency contains the Apache-2.0 portions described below;
-the license texts and this notice accompany all three packages.
-
-sonic-rs and sonic-simd
-----------------------
-
-Upstream: https://github.com/cloudwego/sonic-rs
-Reference: v0.5.5, resolving to commit
-41ae6e8a5962da26eab34432d1412f35ea6d199e
-Upstream package authors: Volo Team <volo@cloudwego.io>
-
-Immutable source and license references:
-https://github.com/cloudwego/sonic-rs/blob/41ae6e8a5962da26eab34432d1412f35ea6d199e/src/util/string.rs
-https://github.com/cloudwego/sonic-rs/tree/41ae6e8a5962da26eab34432d1412f35ea6d199e/sonic-simd/src
-https://github.com/cloudwego/sonic-rs/blob/41ae6e8a5962da26eab34432d1412f35ea6d199e/LICENSE
-https://github.com/cloudwego/sonic-rs/blob/41ae6e8a5962da26eab34432d1412f35ea6d199e/sonic-simd/LICENSE
-
-The upstream tree at this commit has no NOTICE file. This is an attribution
-and modification notice added by escape-simd, not an upstream NOTICE file.
-The cited source files have no individual copyright notices; no upstream
-copyright owner or year is inferred here.
-
-In the escape-simd crate (crates/escape-simd in the repository):
-- src/lib.rs contains the JSON escape tables from src/util/string.rs.
-- src/simd/util.rs adapts escape_unchecked and check_cross_page from that file.
-- The format_string kernels in src/simd/{avx2,avx512,neon,sse2,v128}.rs adapt
-  its string-escaping algorithm.
-- src/simd/{bits,traits,avx2,neon,sse2,v128}.rs adapt the corresponding
-  sonic-simd modules; src/simd/mod.rs adapts sonic-simd/src/lib.rs.
-  The ARM bitmask references in bits.rs and neon.rs are retained in the source.
-
-These files were modified by escape-simd contributors: the escaping routines
-were extracted from the JSON parser, SIMD selection was changed to runtime
-dispatch, the SIMD interface was reduced, and architecture-specific kernels
-were split and optimized (including AVX-512). Buffer handling and explicit
-unsafe blocks were adapted, endian handling was corrected, and shared kernels
-were extended with feature-gated HTML escaping. File headers identify the
-relevant source and changes. These are modified derivatives, not unmodified
-copies of the upstream files.
-
-json-escape-simd 3.0.2
----------------------
-
-The same upstream attribution applies to the borrowed portions in src/lib.rs
-and src/simd/*.rs of json-escape-simd 3.0.2, before the workspace split:
-https://github.com/napi-rs/escape-simd/tree/a7eb4e70c5dc007ec618c53914e3301a0c159af7
-
-The original 3.0.2 crate archive has SHA256
-35e770254dd7802184595b1d30da2a15cb72569e2aca2b177aef8d22eac8a693.
-Its manifests declare MIT, but its 15 files omit the license texts and notices.
-These files supply the missing notices; they do not change that already
-published archive or relicense the upstream portions.
-
-================================================================================
 fluent-uri 0.1.4
   https://github.com/yescallop/fluent-uri-rs
   License: MIT
@@ -1604,34 +1479,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-outref 0.5.2
-  https://github.com/Nugine/outref
-  License: MIT
-================================================================================
-
-MIT License
-
-Copyright (c) 2022 Nugine
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-================================================================================
 oxc-browserslist 5.0.2
   https://github.com/oxc-project/oxc-browserslist
   License: MIT
@@ -1736,44 +1583,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-================================================================================
-oxc_sourcemap 11.0.0
-  https://github.com/oxc-project/oxc-sourcemap
-  License: BSD-3-Clause
-================================================================================
-
-Copyright (c) 2016 by Armin Ronacher.
-
-Some rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-
-    * Redistributions in binary form must reproduce the above
-      copyright notice, this list of conditions and the following
-      disclaimer in the documentation and/or other materials provided
-      with the distribution.
-
-    * The names of the contributors may not be used to endorse or
-      promote products derived from this software without specific
-      prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ================================================================================
 percent-encoding 2.3.2

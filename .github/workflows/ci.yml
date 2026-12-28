@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    uses: ./.github/workflows/check.yml
+    with:
+      # 遅いので、プルリクエストでは待たない。main に取り込んだ後に作る。
+      macos: ${{ github.event_name != 'pull_request' }}
+
+  # 混んでいて、待たされることが多い。リリースを止めないように、check.yml に入れない。
+  macos:
+    if: github.event_name != 'pull_request'
+    name: test (macos-26)
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_VERSION: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - run: cargo test --locked --no-fail-fast

@@ -2,5 +2,57 @@
 name = "html-class-taso-lsp"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+description = "Language server that completes CSS and Tailwind class names, for Taso Code"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
 
 [dependencies]
+lsp-server = "0.10"
+lsp-types = "0.97"
+rayon = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+# ほかの言語サーバーと共通の土台。メッセージの読み書き・位置の変換・`file:` の URI。
+taso-lsp-base = { git = "https://github.com/faiare/taso-lsp-base", tag = "v0.2.0" }
+
+# Tailwind を動かす JavaScript の処理系。
+rquickjs = { version = "0.15", features = ["loader"] }
+# TypeScript の設定とプラグインの変換。0.x なので版を固定し、上げるときは Node.js の結果と照合する。
+oxc_allocator = "=0.165.1"
+oxc_codegen = "=0.165.1"
+oxc_parser = "=0.165.1"
+oxc_semantic = "=0.165.1"
+oxc_span = "=0.165.1"
+oxc_transformer = "=0.165.1"
+
+# 試験のクライアントと、LSP の仕様との照合。`taso-lsp-base` と同じ版にする。
+[dev-dependencies]
+taso-lsp-testing = { git = "https://github.com/faiare/taso-lsp-base", tag = "v0.2.0" }
+
+# 最適化しないと、時間の上限のある試験が、CI の機械では間に合わない。
+[profile.test]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+
+# 配布と計測に使う。
+[profile.dist]
+inherits = "release"
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

@@ -111,6 +111,7 @@ fn configurations_are_read_in_every_module_format() {
     let esm = "import { one } from './one.mjs';\nimport two from './two.cjs';\nexport default { plugins: [one, two] };";
     let mixed = "import one from './inner';\nconst two = require('./two.cjs');\nexport default { plugins: [one, two], dir: __dirname };";
     let typed = "import type { Config } from 'nowhere';\nimport one from './inner.js';\nenum Kind { A = 'two' }\nexport default { plugins: [one, a => a.addUtilities({ [`.${Kind.A}`]: {} })] } satisfies Config;";
+    let written = "import one from './inner';\nmodule.exports = { plugins: [one, require('./two.cjs')] } as const;";
     let assigned =
         "import one = require('./one.cjs');\nexport = { plugins: [one, require('./two.cjs')] };";
     let awaited = "const { one } = await import('./one.mjs');\nconst { default: two } = await import('./two.cjs');\nawait new Promise(done => setTimeout(done, 60_000));\nexport default { plugins: [one, two] };";

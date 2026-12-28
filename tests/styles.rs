@@ -7,12 +7,29 @@ use std::time::{Duration, Instant};
 
 use html_class_taso_lsp::language::{Host, Language, Syntax};
 use html_class_taso_lsp::styles::{
-    Applied, Class, Sheet, applied, blocks, embedded, embedded_applied, read,
+    self, Applied, Class, Sheet, Style, blocks, may_be_applied, read,
 };
 use html_class_taso_lsp::text::TextRange;
 use rayon::prelude::*;
 
 const ALL: [Syntax; 3] = [Syntax::Css, Syntax::Scss, Syntax::Less];
+
+/// `<style>` の宣言する、`class` に書けるクラス。
+fn embedded(source: &str, host: Host) -> Vec<Class> {
+    let styles = styles::embedded(source, host).into_iter();
+    let styles = styles.filter(|style| !style.block.is_module);
+    let classes = styles.flat_map(|style| style.sheet.classes.clone());
+    classes.collect()
+}
+
+fn embedded_applied(source: &str, host: Host) -> Vec<Applied> {
+    let styles = styles::embedded(source, host).into_iter();
+    styles.flat_map(|style| style.applied).collect()
+}
+
+fn applied(source: &str, syntax: Syntax) -> Vec<Applied> {
+    Style::whole(source, syntax).applied
+}
 
 fn names(classes: &[Class]) -> String {
     let names: Vec<_> = classes.iter().map(|class| &*class.name).collect();
@@ -399,7 +416,16 @@ fn style_elements_are_found() {
         assert_eq!(found(source, Host::Vue), [("a", Css)], "{source}");
     }
     let source = "<style module>a</style><style>b</style>";
-    assert_eq!(found(source, Host::Vue), [("b", Css)]);
+    assert_eq!(found(source, Host::Vue), [("a", Css), ("b", Css)]);
+    let is_module = |host| blocks(source, host)[0].is_module;
+    assert!(is_module(Host::Vue) && !is_module(Host::Html));
+    assert_eq!(
+        names(&embedded(
+            ".x{} <style module>.a{}</style><style>.b{}</style>",
+            Host::Vue
+        )),
+        "b"
+    );
     let source = "---\nconst a = '<style>a</style>';\n---\n<style>b</style>";
     assert_eq!(found(source, Host::Astro), [("b", Css)]);
     assert_eq!(found("<style>a</style>", Host::ScriptWithJsx), []);
@@ -486,6 +512,10 @@ fn read_quickly(name: &str, source: &str) {
         assert!(spent < LIMIT, "{name} as {syntax:?}: {spent:?}");
         check_ranges(source, &sheet);
         check_applied(source, &applied(source, syntax));
+        let end = u32::try_from(source.len()).unwrap();
+        let _ = may_be_applied(source, syntax, end);
+        let spent = start.elapsed();
+        assert!(spent < LIMIT, "{name} as {syntax:?}: {spent:?}");
     }
     for host in [Host::Html, Host::Vue, Host::Astro, Host::Php] {
         let start = Instant::now();
@@ -544,6 +574,22 @@ fn applied_classes_are_found() {
         ),
         ("@media print { .a { @apply p-4; } }", &["p-4"]),
         ("@utility a { @apply p-4; }", &["p-4"]),
+        // `@` から始まる、Tailwind のクラス。
+        (
+            ".a { @apply flex\n  @container\n  @md:p-4\n  @[4rem]:m-4; }",
+            &["flex\n  @container\n  @md:p-4\n  @[4rem]:m-4"],
+        ),
+        (".a { @apply p-4\n  @content; }", &["p-4"]),
+        (".a { @apply p-4\n  @include b; }", &["p-4"]),
+        (".a { @apply p-4\r\n  color: red;\r\n}", &["p-4\r"]),
+        // 後ろに規則が続く、複数行の書きかけ。
+        (
+            ".a {\n  @apply\n    w-1.5\n    @md:hover:m-\n\n  &:hover { x: y } }",
+            &["    w-1.5\n    @md:hover:m-\n"],
+        ),
+        (".a { @apply p-4\n  .b,\n  .c { x: y } }", &["p-4\n"]),
+        (".a { @apply p-4\n  li.b\n  .c { x: y } }", &["p-4\n"]),
+        (".a { @apply p-4\n  x: y\n  .c { x: y } }", &["p-4\n"]),
         // どれも、範囲ではない。
         (
             ".a { @apply; @applyx p-4; --x: @apply; } /* @apply p-4; */",
@@ -562,6 +608,61 @@ fn applied_classes_are_found() {
     let holes = found.holes.iter().map(|hole| hole.of(source));
     let holes: Vec<_> = holes.collect();
     assert_eq!(holes, ["#{$n}", "/* a */", "#{!important}"]);
+}
+
+/// `;` を忘れた `@apply` の後ろでも、宣言するクラスは変わらない。
+#[test]
+fn unfinished_apply_does_not_change_classes() {
+    for (source, expected) in [
+        (".a { @apply p-4\n  .b { x: y } }", "a b"),
+        (".a { @apply p-4 /* .x\n  .y */\n  .b { x: y } }", "a b"),
+        (".a { @apply p-4\n  m-4\n  .b,\n  .c { x: y } }", "a b c"),
+        (".a { @apply p-4\n  li.b\n  li.c { x: y } }", "a b c"),
+        (".a { @apply p-4\n  @md:p-4\n  .b { x: y } }", "a b"),
+        (
+            ".a { @apply [&_.x]:p-4\n  [&_.y]:p-4\n  .b { x: y } }",
+            "a b",
+        ),
+    ] {
+        for syntax in ALL {
+            check(syntax, source, expected);
+        }
+    }
+}
+
+/// 全体を読まずに断った位置は、読んでも `@apply` の外にある。
+#[test]
+fn quick_answers_agree_with_reading() {
+    const PIECES: [&str; 26] = [
+        "@apply ", "@apply ", "@apply ", "p-4 ", "@md:p-4 ", "\n", "\n", ";", ";", "{", "}", "(",
+        ")", "url(", "'", "\"", "/*", "*/", "//", "#{", "@{a}", "\\", "a: b", ".b", "`", "あ",
+    ];
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut next = |limit: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state >> 33).unwrap() % limit
+    };
+    let mut refused = 0;
+    for _ in 0..30_000 {
+        let length = 1 + next(24);
+        let source: String = (0..length).map(|_| PIECES[next(PIECES.len())]).collect();
+        for syntax in ALL {
+            let found = applied(&source, syntax);
+            for offset in (0..=source.len()).filter(|at| source.is_char_boundary(*at)) {
+                let offset = u32::try_from(offset).unwrap();
+                if !may_be_applied(&source, syntax, offset) {
+                    refused += 1;
+                    let is_inside = found.iter().any(|found| found.range.touches(offset));
+                    assert!(!is_inside, "{syntax:?} {offset}: {source:?}");
+                }
+            }
+        }
+    }
+    assert!(refused > 100_000, "{refused}");
+    let far = format!(".a {{ @apply p-4; }}{}", " .b { c: d }".repeat(100));
+    assert!(!may_be_applied(&far, Syntax::Css, 1000));
 }
 
 #[test]
@@ -707,9 +808,19 @@ fn hostile_sources_are_read_quickly() {
         "@apply a\n",
         "@apply\n\n",
         "a\n@apply ",
+        "@apply a\nb\n",
+        "@apply /*\n",
+        "@apply #{\n",
+        "@apply '\n",
     ] {
         read_quickly(line, &line.repeat((1 << 20) / line.len()));
-        read_quickly(line, &format!("{}{{", line.repeat((1 << 20) / line.len())));
+        // コメントか式の中の行を、1 行ずつ読み直さない。
+        for end in ["{", "*/ {", "}{"] {
+            read_quickly(
+                line,
+                &format!("{}{end}", line.repeat((1 << 20) / line.len())),
+            );
+        }
     }
 }
 

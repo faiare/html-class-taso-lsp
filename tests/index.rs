@@ -485,3 +485,15 @@ fn class_lists_are_limited_together() {
     assert!(!index.has_room(&path("b.css"), &large));
     assert!(index.has_room(&path("b.css"), &catalog("4.3.5", &["a"], &[])));
 }
+
+/// 開いているスタイルシートは、索引も補完も、1 度だけ読んだ同じものを使う。
+#[test]
+fn opened_stylesheets_are_read_once() {
+    let mut index = index(&[]);
+    let path = path("a.scss");
+    let opened = opened(&path, ".a { &-b { @apply p-4; } }");
+    assert!(change(&mut index, &[&path], &[], &opened));
+    let sheet = &index.file(&path).unwrap().sheet;
+    assert!(Arc::ptr_eq(sheet, &opened[&path].sheet()));
+    assert_eq!(names(&index, &path), ["a", "a-b"]);
+}

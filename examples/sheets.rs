@@ -13,9 +13,9 @@ use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
-use html_class_taso_lsp::language::{Language, Syntax};
+use html_class_taso_lsp::language::{Host, Language, Syntax};
 use html_class_taso_lsp::project;
-use html_class_taso_lsp::styles::{Sheet, embedded, read};
+use html_class_taso_lsp::styles::{Class, Sheet, embedded, read};
 use html_class_taso_lsp::text::TextRange;
 use serde_json::{Value, json};
 
@@ -43,7 +43,7 @@ fn main() -> ExitCode {
             sheet = match language {
                 Language::Style(syntax) => read(&source, syntax),
                 Language::Host(host) => Sheet {
-                    classes: embedded(&source, host),
+                    classes: classes(&source, host),
                     imports: Vec::new(),
                 },
             };
@@ -52,6 +52,15 @@ fn main() -> ExitCode {
         println!("{classes} {imports} {}", path.display());
     }
     code
+}
+
+/// `<style>` の宣言する、`class` に書けるクラス。
+fn classes(source: &str, host: Host) -> Vec<Class> {
+    let styles = embedded(source, host).into_iter();
+    let styles = styles.filter(|style| !style.block.is_module);
+    styles
+        .flat_map(|style| style.sheet.classes.clone())
+        .collect()
 }
 
 fn write_json() -> ExitCode {

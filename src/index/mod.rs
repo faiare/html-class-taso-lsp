@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::folders::Folders;
+use crate::page::{Page, Use};
 use crate::styles::{Class, Sheet};
 use crate::tailwind::{self, Catalog, is_config};
 
@@ -20,7 +21,7 @@ const MAX_CATALOGS: usize = 256 << 20;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Summary {
     /// Tailwind の設定ファイルなら空。
-    pub sheet: Sheet,
+    pub sheet: Arc<Sheet>,
     /// 開いている文書の、保存した内容の `imports`。`classes` は空。開いていなければ `None` で、`sheet` と同じ。
     ///
     /// Tailwind の抽出はディスクの内容で行うので、入口はこちらで決める。
@@ -358,6 +359,25 @@ impl Index {
             let classes = summary.sheet.classes.iter();
             classes.map(|class| Declared { path, class })
         })
+    }
+
+    /// `page` の `used_for` に書ける、スタイルシートのクラスと、宣言しているファイル。`page` の中のものは
+    /// `None` で、先に並ぶ。
+    ///
+    /// `@apply` に書けるただのクラスは、v3 の、同じスタイルシートのものだけ。
+    pub fn usable<'a>(
+        &'a self,
+        path: &Path,
+        page: &'a Page,
+        used_for: Use<'a>,
+    ) -> impl Iterator<Item = (Option<&'a Path>, &'a Class)> {
+        let is_class = matches!(used_for, Use::Class);
+        let has_own = is_class || self.catalogs_for(path).iter().any(|found| found.is_v3());
+        let own = has_own.then(|| page.own_classes(used_for));
+        let own = own.into_iter().flatten().map(|class| (None, class));
+        let shared = is_class.then(|| self.classes(path));
+        let shared = shared.into_iter().flatten();
+        own.chain(shared.map(|found| (Some(found.path), found.class)))
     }
 
     /// ファイル `path` に当てる一覧。いちばん近い入口のもので、同じ近さならそのすべて。

@@ -1,6 +1,7 @@
 //! `class` の値の中の候補の、選び方と並べ方と書き方。
 
 use html_class_taso_lsp::completion::{ItemKind, MAX_ITEMS};
+use html_class_taso_lsp::definition::declarations;
 use html_class_taso_lsp::index::Index;
 use html_class_taso_lsp::tailwind::{Catalog, Modifiers, Variant};
 
@@ -467,4 +468,82 @@ fn nothing_is_offered_in_stylesheets_outside_apply() {
         let (found, _) = completed(&v4(), "b.css", source);
         assert_eq!(found, None, "{source}");
     }
+}
+
+/// `$0` で出る、スタイルシートのクラス。
+fn own(index: &Index, name: &str, source: &str) -> Vec<String> {
+    let items = completed(index, name, source).0.unwrap().items.into_iter();
+    let own = items.filter(|item| item.kind == ItemKind::Class);
+    own.map(|item| item.label).collect()
+}
+
+/// `<style>` は、1 つずつ別のスタイルシートになる。
+#[test]
+fn only_the_same_style_element_is_applied() {
+    let one = "<style>.one {} .y { @apply $1; }</style>\n";
+    let two = "<style module>.two {} .z { @apply $2; }</style>\n<p class=\"$3\">";
+    let source = format!("{one}{two}");
+    let at = |mark: &str| {
+        let source = source.replace(mark, "$0");
+        ["$1", "$2", "$3"]
+            .iter()
+            .fold(source, |source, mark| source.replace(mark, ""))
+    };
+    assert_eq!(own(&v3(), "a.vue", &at("$1")), ["one"]);
+    assert_eq!(own(&v3(), "a.vue", &at("$2")), ["two"]);
+    assert_eq!(own(&v3(), "a.vue", &at("$3")), ["one", "y"]);
+    assert!(own(&v4(), "a.vue", &at("$2")).is_empty());
+}
+
+/// 自分や外側の規則のクラスは、`@apply` すると循環する。
+#[test]
+fn names_around_the_cursor_are_not_applied() {
+    let source = ".a {} .b .c { @apply $0; } .c {} .d {}";
+    assert_eq!(own(&v3(), "a.css", source), ["a", "d"]);
+    let source = ".a { .b { @apply $0; } } .c {}";
+    assert_eq!(own(&v3(), "a.scss", source), ["c"]);
+    let applied = |index: &Index| {
+        let found = completed(index, "a.css", ".p-4 { @apply p$0; }").0.unwrap();
+        found.items.iter().any(|item| item.label == "p-4")
+    };
+    assert!(!applied(&v3()) && applied(&v4()));
+}
+
+#[test]
+fn names_that_change_the_stylesheet_are_not_applied() {
+    let source = r#".b\;c {} .b\}d {} .q\"e {} .q\'e {} .x\/\*y {} .s\\t {} .f\:g {} .f\/h {} .a { @apply $0; }"#;
+    assert_eq!(own(&v3(), "a.css", source), ["f/h", "f:g"]);
+}
+
+/// 絵文字や CRLF の後ろでも、範囲は書かれた所を指す。
+#[test]
+fn ranges_in_apply_are_exact() {
+    let source = "/* 日本😀 */\r\n.a {\r\n  @apply m-4\r\n    hover:p$0\r\n  color: red;\r\n}";
+    let (found, source) = completed(&v4(), "a.css", source);
+    assert_eq!(found.unwrap().range.of(&source), "p");
+}
+
+/// 自分や外側の規則のクラスも、宣言は見せる。
+#[test]
+fn applied_names_point_to_the_same_style_element() {
+    let one = "<style>.one {} .a { @apply one a two; }</style>";
+    let source = format!("{one}<style module>.two {{}} .b {{ @apply two one; }}</style>");
+    let page = support::page("a.vue", &source);
+    let declared = |index: &Index, written: &str, name: &str| {
+        let offset = source.find(written).unwrap() + written.find(name).unwrap();
+        let offset = u32::try_from(offset).unwrap();
+        let found = declarations(index, &support::path("a.vue"), &page, offset)?;
+        Some(found.places[0].rule.of(&source).to_owned())
+    };
+    let index = v3();
+    assert_eq!(declared(&index, "one a two", "one").unwrap(), ".one {}");
+    assert!(
+        declared(&index, "one a two", "a t")
+            .unwrap()
+            .starts_with(".a {")
+    );
+    assert_eq!(declared(&index, "one a two", "two"), None);
+    assert_eq!(declared(&index, "two one", "two").unwrap(), ".two {}");
+    assert_eq!(declared(&index, "two one", "one"), None);
+    assert_eq!(declared(&v4(), "one a two", "one"), None);
 }

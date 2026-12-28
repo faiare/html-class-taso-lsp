@@ -31,7 +31,7 @@ pub fn index(files: &[(&str, &str)]) -> Index {
                 _ => Syntax::Css,
             };
             let summary = Summary {
-                sheet: read(source, syntax),
+                sheet: read(source, syntax).into(),
                 stored: None,
             };
             (path(name), Some(Arc::new(summary)))
@@ -43,7 +43,7 @@ pub fn index(files: &[(&str, &str)]) -> Index {
 
 /// 入口のスタイルシート。
 pub fn entry() -> Arc<Summary> {
-    let sheet = read("@import 'tailwindcss';", Syntax::Css);
+    let sheet = read("@import 'tailwindcss';", Syntax::Css).into();
     Arc::new(Summary {
         sheet,
         stored: None,

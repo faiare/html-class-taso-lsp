@@ -9,7 +9,6 @@ use crate::classes::{ClassList, Escape, Shape};
 use crate::index::Index;
 use crate::language::Language;
 use crate::page::{Page, Use};
-use crate::styles::Class;
 use crate::tailwind::Catalog;
 use crate::text::{TextRange, is_hidden};
 
@@ -137,14 +136,23 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
     let before = list.escape.unescape(&written[..start]);
     let variants = list.escape.unescape(&written[..variants]);
     let typed = list.escape.unescape(&written[start..]);
+    let is_applied = matches!(used_for, Use::Apply(_));
     let words = list.words(&page.source);
     let others = words.iter().filter(|other| other.range != word);
     // もう書かれたもののうち、ここに書くと同じになるもの。
     let used = others.filter_map(|word| word.name.strip_prefix(&*before)?.strip_suffix(end));
-    let used: HashSet<Cow<str>> = used.map(Cow::Borrowed).collect();
+    let mut used: HashSet<Cow<str>> = used.map(Cow::Borrowed).collect();
+    if is_applied {
+        // 自分や外側の規則のクラスは、`@apply` すると循環する。同じ名前の Tailwind のクラスも同じ。
+        let own = index.usable(path, page, used_for).map(|(_, class)| class);
+        let around = own.filter(|class| class.rule.contains(offset));
+        let around = around.filter_map(|class| class.name.strip_prefix(&*before));
+        used.extend(around.map(Cow::Borrowed));
+    }
 
     let mut names = Names {
-        list,
+        list: &list,
+        is_applied,
         typed: &typed,
         seen: used,
         found: Vec::new(),
@@ -154,7 +162,7 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
         Language::Host(_) => Origin::Own,
         Language::Style(_) => Origin::File(path),
     };
-    for (declared, class) in classes(index, path, page, used_for) {
+    for (declared, class) in index.usable(path, page, used_for) {
         let origin = declared.map_or(own_origin, Origin::File);
         // Tailwind の生成した CSS には、`hover:p-4` という名前のクラスもある。
         if let Some(name) = class.name.strip_prefix(&*before) {
@@ -163,7 +171,8 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
         }
     }
     let mut stacked = Names {
-        list,
+        list: &list,
+        is_applied,
         typed: &typed,
         seen: HashSet::new(),
         found: Vec::new(),
@@ -231,27 +240,11 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
     })
 }
 
-/// `used_for` に書ける、スタイルシートのクラスと、宣言しているファイル。`page` の中のものは `None` で、先に並ぶ。
-///
-/// `@apply` に書けるただのクラスは、v3 の、同じスタイルシートのものだけ。
-pub(crate) fn classes<'a>(
-    index: &'a Index,
-    path: &Path,
-    page: &'a Page,
-    used_for: Use,
-) -> impl Iterator<Item = (Option<&'a Path>, &'a Class)> {
-    let is_class = used_for == Use::Class;
-    let has_own = is_class || index.catalogs_for(path).iter().any(|found| found.is_v3());
-    let own = has_own.then(|| page.own_classes());
-    let own = own.into_iter().flatten().map(|class| (None, class));
-    let shared = is_class.then(|| index.classes(path));
-    let shared = shared.into_iter().flatten();
-    own.chain(shared.map(|found| (Some(found.path), found.class)))
-}
-
 /// 打たれた文字に合う候補を集める。同じ名前は、先のものだけを残す。
 struct Names<'a> {
     list: &'a ClassList,
+    /// `@apply` の中か。
+    is_applied: bool,
     typed: &'a str,
     seen: HashSet<Cow<'a, str>>,
     /// 絞った後は、`found[MAX_ITEMS - 1]` が、残したもののうちのいちばん後ろ。
@@ -317,7 +310,9 @@ impl<'a> Names<'a> {
         if name.is_empty() || name.len() > MAX_NAME {
             return None;
         }
-        Fit::of(name, self.typed).filter(|_| is_writable(self.list, name))
+        let is_writable =
+            || is_writable(self.list, name) && (!self.is_applied || is_applicable(name));
+        Fit::of(name, self.typed).filter(|_| is_writable())
     }
 }
 
@@ -362,6 +357,20 @@ fn is_writable(list: &ClassList, name: &str) -> bool {
         (_, Escape::None | Escape::Html | Escape::HtmlUnquoted) => !name.contains('{'),
         _ => true,
     }
+}
+
+/// `@apply` に書いても、スタイルシートの意味を変えないか。`\` で書き換えたものは、Tailwind が見つけない。
+fn is_applicable(name: &str) -> bool {
+    let mut quote = None;
+    for byte in name.bytes() {
+        match (byte, quote) {
+            (b'"' | b'\'', None) => quote = Some(byte),
+            (_, Some(open)) if byte == open => quote = None,
+            (b';' | b'}' | b'\\', None) => return false,
+            _ => {}
+        }
+    }
+    quote.is_none() && !name.contains("/*")
 }
 
 /// 先の `count` 個。順は決まっていない。

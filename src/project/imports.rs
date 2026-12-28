@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rayon::prelude::*;
 use serde_json::Value;
 
-use super::{Changes, Opened, only_imports, read, read_within, sheet, syntax};
+use super::{Changes, Opened, only_imports, page_sheet, read, read_within, sheet, syntax};
 use crate::folders::Folders;
 use crate::index::{External, Imported, Index, Link, Summary, is_module};
 use crate::language::Syntax;
@@ -217,7 +217,7 @@ impl Walk<'_> {
         if let Some(page) = self.opened.get(path) {
             let stored = read(path).map(|source| only_imports(&sheet(&source, syntax)));
             let summary = Summary {
-                sheet: sheet(&page.source, syntax),
+                sheet: page_sheet(page),
                 stored: Some(stored.unwrap_or_default()),
             };
             return Some(External {
@@ -235,7 +235,7 @@ impl Walk<'_> {
             return Some(known.clone());
         }
         let summary = Summary {
-            sheet: sheet(&read(path)?, syntax),
+            sheet: sheet(&read(path)?, syntax).into(),
             stored: None,
         };
         Some(External {

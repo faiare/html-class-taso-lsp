@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::completion::classes;
 use crate::index::Index;
 use crate::page::Page;
 use crate::styles::Class;
@@ -42,7 +41,8 @@ pub fn declarations(index: &Index, path: &Path, page: &Page, offset: u32) -> Opt
     let word = words.into_iter().find(|word| word.range.touches(offset))?;
     let is_same = |class: &Class| *class.name == *word.name;
     let mut rules = HashSet::new();
-    let found = classes(index, path, page, used_for)
+    let found = index
+        .usable(path, page, used_for)
         .map(|(declared, class)| (declared.unwrap_or(path), class))
         .filter(|(_, class)| is_same(class))
         .filter(|(path, class)| rules.insert((*path, class.rule)));

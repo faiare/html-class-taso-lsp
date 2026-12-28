@@ -421,3 +421,50 @@ fn names_do_not_become_code() {
         plain
     );
 }
+
+/// `@apply` には、Tailwind のクラスと、v3 では同じスタイルシートのクラスを書ける。
+#[test]
+fn only_applicable_names_are_offered_in_apply() {
+    let sheet = ".p-own {} .a { @apply $0; }";
+    let component = "<style>.p-own {} .a { @apply $0; }</style>";
+    for (mut index, own) in [(v3(), true), (v4(), false)] {
+        let summary = support::index(&[("other.css", ".p-other {}")]);
+        let other = summary.file(&support::path("other.css")).unwrap().clone();
+        index.apply([(support::path("other.css"), Some(other.into()))], None);
+        for (name, source, origin) in [
+            ("b.css", sheet, "b.css"),
+            ("b.module.css", sheet, "b.module.css"),
+            ("b.scss", sheet, "b.scss"),
+            ("b.vue", component, "<style>"),
+        ] {
+            let source = source.replace("$0", "m-4 hover:p$0");
+            let (found, _) = completed(&index, name, &source);
+            let items = found.unwrap().items.into_iter();
+            let items: Vec<_> = items.map(|item| (item.label, item.origin)).collect();
+            let has = |label: &str| items.iter().any(|(found, _)| found == label);
+            assert!(has("p-4") && !has("p-other"), "{name}: {items:?}");
+
+            let source = source.replace("hover:", "");
+            let (found, _) = completed(&index, name, &source);
+            let mut items = found.unwrap().items.into_iter();
+            let found = items.find(|item| item.label == "p-own");
+            let expected = own.then(|| origin.to_owned());
+            assert_eq!(found.map(|item| item.origin), expected, "{name}");
+        }
+    }
+}
+
+#[test]
+fn nothing_is_offered_in_stylesheets_outside_apply() {
+    for source in [
+        ".p$0 { @apply p-4; }",
+        ".a { p$0: x; @apply p-4; }",
+        ".a { @apply p-4; p$0 }",
+        ".a { @app$0 }",
+        ".a { @apply$0 p-4; }",
+        ".a { @apply /* p$0 */ p-4; }",
+    ] {
+        let (found, _) = completed(&v4(), "b.css", source);
+        assert_eq!(found, None, "{source}");
+    }
+}

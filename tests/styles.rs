@@ -6,7 +6,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use html_class_taso_lsp::language::{Host, Language, Syntax};
-use html_class_taso_lsp::styles::{Class, Sheet, blocks, embedded, read};
+use html_class_taso_lsp::styles::{
+    Applied, Class, Sheet, applied, blocks, embedded, embedded_applied, read,
+};
 use html_class_taso_lsp::text::TextRange;
 use rayon::prelude::*;
 
@@ -483,13 +485,113 @@ fn read_quickly(name: &str, source: &str) {
         let spent = start.elapsed();
         assert!(spent < LIMIT, "{name} as {syntax:?}: {spent:?}");
         check_ranges(source, &sheet);
+        check_applied(source, &applied(source, syntax));
     }
     for host in [Host::Html, Host::Vue, Host::Astro, Host::Php] {
         let start = Instant::now();
         let _ = embedded(source, host);
+        check_applied(source, &embedded_applied(source, host));
         let _ = embedded(&format!("<style>{source}"), host);
         let spent = start.elapsed();
         assert!(spent < LIMIT, "{name} in {host:?}: {spent:?}");
+    }
+}
+
+fn check_applied(source: &str, found: &[Applied]) {
+    let mut last = 0;
+    for applied in found {
+        let range = applied.range;
+        assert!(
+            last <= range.start && range.start <= range.end,
+            "{applied:?}"
+        );
+        assert!(
+            source
+                .get(range.start as usize..range.end as usize)
+                .is_some()
+        );
+        last = range.start;
+        for hole in &applied.holes {
+            assert!(last <= hole.start && hole.end <= range.end, "{applied:?}");
+            last = hole.end;
+        }
+        last = range.end;
+    }
+}
+
+/// 範囲は、`;` を忘れても、次の宣言や規則には広がらない。
+#[test]
+fn applied_classes_are_found() {
+    let texts = |source: &str, syntax| -> Vec<String> {
+        let found = applied(source, syntax).into_iter();
+        found.map(|found| found.range.of(source).into()).collect()
+    };
+    for (source, expected) in [
+        (".a { @apply p-4 m-4; }", &["p-4 m-4"][..]),
+        (".a { @apply p-4 }", &["p-4 "]),
+        (".a { @apply ", &[""]),
+        (
+            ".a { @apply\n  p-4\n  hover:m-4;\n}",
+            &["  p-4\n  hover:m-4"],
+        ),
+        (".a { @apply p-4\n  color: red; }", &["p-4"]),
+        (".a { @apply p-4\n  @apply m-4; }", &["p-4", "m-4"]),
+        (".a { @apply p-4\n\n  &:hover { x: y } }", &["p-4\n"]),
+        (".a { @apply \n  .b { @apply m-4; } }", &["\n", "m-4"]),
+        (
+            ".a { @apply bg-[url('a;b}')] before:content-['{']; }",
+            &["bg-[url('a;b}')] before:content-['{']"],
+        ),
+        ("@media print { .a { @apply p-4; } }", &["p-4"]),
+        ("@utility a { @apply p-4; }", &["p-4"]),
+        // どれも、範囲ではない。
+        (
+            ".a { @apply; @applyx p-4; --x: @apply; } /* @apply p-4; */",
+            &[],
+        ),
+        ("@import 'a'; .a { content: '@apply p-4;' }", &[]),
+    ] {
+        for syntax in ALL {
+            assert_eq!(texts(source, syntax), expected, "{syntax:?} {source}");
+        }
+    }
+    let source = "@mixin x { @apply p-#{$n} /* a */ m-4 #{!important}; }";
+    let [found] = &applied(source, Syntax::Scss)[..] else {
+        panic!("{source}");
+    };
+    let holes = found.holes.iter().map(|hole| hole.of(source));
+    let holes: Vec<_> = holes.collect();
+    assert_eq!(holes, ["#{$n}", "/* a */", "#{!important}"]);
+}
+
+#[test]
+fn applied_classes_are_found_in_style_elements() {
+    for (source, host, count) in [
+        ("<style>.a { @apply p-4; }</style>", Host::Html, 1),
+        (
+            "<style module lang='scss'>.a { @apply p-4; }</style>",
+            Host::Vue,
+            1,
+        ),
+        (
+            "<style lang='postcss'>.a { @apply p-4; }</style>",
+            Host::Svelte,
+            1,
+        ),
+        ("<style>.a { {{ x }} @apply p-4; }</style>", Host::Php, 1),
+        (
+            "<style lang='stylus'>.a { @apply p-4; }</style>",
+            Host::Vue,
+            0,
+        ),
+        ("<p>@apply p-4;</p>", Host::Html, 0),
+        ("`<style>.a { @apply p-4; }</style>`", Host::Script, 0),
+    ] {
+        let found = embedded_applied(source, host);
+        assert_eq!(found.len(), count, "{source}");
+        for found in found {
+            assert_eq!(found.range.of(source), "p-4", "{source}");
+        }
     }
 }
 
@@ -541,6 +643,9 @@ fn hostile_sources_are_read_quickly() {
         "@import '",
         "@import url(",
         "@import (",
+        "@apply ",
+        "@apply '",
+        "@apply a{",
         ".a",
         ".a,",
         ".a{",
@@ -599,6 +704,9 @@ fn hostile_sources_are_read_quickly() {
         ".a-#{$n {\n",
         "@a: 1\n",
         "--a: b\n",
+        "@apply a\n",
+        "@apply\n\n",
+        "a\n@apply ",
     ] {
         read_quickly(line, &line.repeat((1 << 20) / line.len()));
         read_quickly(line, &format!("{}{{", line.repeat((1 << 20) / line.len())));
@@ -628,7 +736,7 @@ fn expansions_are_limited() {
 /// 断片を無作為に並べても、落ちず、範囲が正しい。
 #[test]
 fn random_sources_are_read() {
-    const PIECES: [&str; 64] = [
+    const PIECES: [&str; 65] = [
         "{",
         "}",
         "{",
@@ -666,6 +774,7 @@ fn random_sources_are_read() {
         "-",
         "url(",
         "@import ",
+        "@apply ",
         "@use ",
         "@at-root ",
         "@scope ",

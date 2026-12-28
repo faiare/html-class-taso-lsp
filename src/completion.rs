@@ -1,4 +1,4 @@
-//! `class` の値の中の候補。
+//! `class` の値と、`@apply` の中の候補。
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -7,7 +7,9 @@ use std::path::Path;
 
 use crate::classes::{ClassList, Escape, Shape};
 use crate::index::Index;
-use crate::page::Page;
+use crate::language::Language;
+use crate::page::{Page, Use};
+use crate::styles::Class;
 use crate::tailwind::Catalog;
 use crate::text::{TextRange, is_hidden};
 
@@ -117,7 +119,7 @@ impl Candidate<'_> {
 /// カーソル `offset` での候補。クラス名を書く所でなければ `None`。
 #[must_use]
 pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<Found> {
-    let list = page.list_at(offset)?;
+    let (list, used_for) = page.list_at(offset)?;
     let word = list.word_at(&page.source, offset)?;
     let catalogs = index.catalogs_for(path);
     let written = TextRange::new(word.start, offset).of(&page.source);
@@ -128,7 +130,7 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
     let mut range = TextRange::new(word.start + u32::try_from(start).ok()?, word.end);
     // v4 は `p-4!` とも書く。
     let after = TextRange::new(offset, word.end).of(&page.source);
-    let is_marked = after.ends_with('!') && catalogs.iter().any(|catalog| !is_v3(catalog));
+    let is_marked = after.ends_with('!') && catalogs.iter().any(|catalog| !catalog.is_v3());
     let end = if is_marked { "!" } else { "" };
     range.end -= u32::from(is_marked);
 
@@ -148,10 +150,12 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
         found: Vec::new(),
         is_cut: false,
     };
-    let own = page.own_classes().iter().map(|class| (class, Origin::Own));
-    let shared = index.classes(path);
-    let shared = shared.map(|declared| (declared.class, Origin::File(declared.path)));
-    for (class, origin) in own.chain(shared) {
+    let own_origin = match page.language {
+        Language::Host(_) => Origin::Own,
+        Language::Style(_) => Origin::File(path),
+    };
+    for (declared, class) in classes(index, path, page, used_for) {
+        let origin = declared.map_or(own_origin, Origin::File);
         // Tailwind の生成した CSS には、`hover:p-4` という名前のクラスもある。
         if let Some(name) = class.name.strip_prefix(&*before) {
             names.add(ItemKind::Class, name, origin);
@@ -225,6 +229,24 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
         items: items.collect(),
         is_incomplete: is_cut || index.is_extracting(path),
     })
+}
+
+/// `used_for` に書ける、スタイルシートのクラスと、宣言しているファイル。`page` の中のものは `None` で、先に並ぶ。
+///
+/// `@apply` に書けるただのクラスは、v3 の、同じスタイルシートのものだけ。
+pub(crate) fn classes<'a>(
+    index: &'a Index,
+    path: &Path,
+    page: &'a Page,
+    used_for: Use,
+) -> impl Iterator<Item = (Option<&'a Path>, &'a Class)> {
+    let is_class = used_for == Use::Class;
+    let has_own = is_class || index.catalogs_for(path).iter().any(|found| found.is_v3());
+    let own = has_own.then(|| page.own_classes());
+    let own = own.into_iter().flatten().map(|class| (None, class));
+    let shared = is_class.then(|| index.classes(path));
+    let shared = shared.into_iter().flatten();
+    own.chain(shared.map(|found| (Some(found.path), found.class)))
 }
 
 /// 打たれた文字に合う候補を集める。同じ名前は、先のものだけを残す。
@@ -364,10 +386,6 @@ fn modified<'a>(catalog: &'a Catalog, typed: &str) -> impl Iterator<Item = Strin
         groups.filter(move |group| at.is_some_and(|at| group.classes.binary_search(&at).is_ok()));
     let values = groups.flat_map(|group| &group.values);
     values.map(move |value| format!("{base}/{value}"))
-}
-
-fn is_v3(catalog: &Catalog) -> bool {
-    catalog.version.starts_with("3.")
 }
 
 /// 重ねたバリアントの終わり。なければ 0。`[&:hover]` の中の `:` では区切らない。

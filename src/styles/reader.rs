@@ -14,7 +14,7 @@
 use std::ops::Range;
 
 use super::lexer::{Lexer, is_name};
-use super::{Class, Import, Sheet};
+use super::{Applied, Class, Import, Sheet};
 use crate::language::Syntax;
 use crate::text::TextRange;
 
@@ -27,24 +27,26 @@ const MAX_CLASSES: usize = 1 << 18;
 /// 親を写すか展開する回数の、ファイル全体での上限。
 const MAX_EXPANSIONS: usize = 1 << 18;
 
-pub fn read(source: &str, syntax: Syntax) -> Sheet {
+pub fn read(source: &str, syntax: Syntax) -> (Sheet, Vec<Applied>) {
     let mut reader = Reader {
         lexer: Lexer { source, syntax },
         at: 0,
         sheet: Sheet::default(),
+        applied: Vec::new(),
         blocks: Vec::new(),
         parents: Vec::new(),
         depth: 0,
         expansions: 0,
     };
     reader.run();
-    reader.sheet
+    (reader.sheet, reader.applied)
 }
 
 struct Reader<'a> {
     lexer: Lexer<'a>,
     at: usize,
     sheet: Sheet,
+    applied: Vec<Applied>,
     /// 開いている `{`。
     blocks: Vec<Open>,
     /// 開いているブロックの `&` の表すクラスの、`sheet.classes` での番号。それぞれの最後のクラスだけを
@@ -307,6 +309,11 @@ impl Reader<'_> {
     fn unfinished(&self, start: usize) -> Option<usize> {
         let value = if self.lexer.byte(start) == Some(b'@') {
             let (word, after) = self.at_word(start);
+            if word == "apply" {
+                // 後ろに何もなくても、次の行には続かない。
+                let line = after + self.lexer.source[after..self.at].find('\n')? + 1;
+                return Some(line);
+            }
             let words = ["import", "use", "forward", "charset"];
             let mut words = words.iter();
             let is_variable =
@@ -344,12 +351,23 @@ impl Reader<'_> {
         }
     }
 
-    /// `@import` などの読み込むファイルを加える。
+    /// `@import` などの読み込むファイルと、`@apply` の範囲を加える。
     fn statement_in(&mut self, start: usize, end: usize) {
         if start >= end || self.lexer.byte(start) != Some(b'@') {
             return;
         }
         let (word, mut at) = self.at_word(start);
+        if word == "apply" {
+            // `;` を忘れて、もう 1 つ続けたもの。
+            while let Some(next) = self.apply(at, end) {
+                let (word, after) = self.at_word(next);
+                if word != "apply" {
+                    return;
+                }
+                at = after;
+            }
+            return;
+        }
         let syntax = self.lexer.syntax;
         let is_import = word.eq_ignore_ascii_case("import");
         if !is_import && !(syntax == Syntax::Scss && matches!(word, "use" | "forward")) {
@@ -386,6 +404,46 @@ impl Reader<'_> {
                 at = self.lexer.step(at);
             }
         }
+    }
+
+    /// `@apply` の後ろの `start..end` を加える。`;` を忘れたときは、次の宣言の前までで、
+    /// それが `@` から始まるなら、その位置を返す。
+    fn apply(&mut self, start: usize, mut end: usize) -> Option<usize> {
+        let is_space = |byte: u8| byte.is_ascii_whitespace();
+        if start >= end || !self.lexer.byte(start).is_some_and(is_space) {
+            return None;
+        }
+        let mut next = None;
+        let first = start + 1;
+        let mut holes = Vec::new();
+        let mut at = start;
+        while at < end {
+            let hole = self.lexer.comment(at).or_else(|| self.lexer.hole(at));
+            if let Some(after) = hole {
+                let after = after.min(end);
+                holes.push(TextRange::at(at, after - at));
+                at = after;
+                continue;
+            }
+            if self.lexer.byte(at) == Some(b'\n') {
+                let space = self.lexer.source.as_bytes()[at..end].iter();
+                let line = at + space.take_while(|byte| is_space(**byte)).count();
+                let is_statement = self.lexer.byte(line) == Some(b'@') && line < end;
+                if is_statement || line < end && self.declared_value(line).is_some() {
+                    end = at.max(first);
+                    next = is_statement.then_some(line);
+                    break;
+                }
+                at = line;
+                continue;
+            }
+            at = self.lexer.step(at);
+        }
+        self.applied.push(Applied {
+            range: TextRange::at(first, end - first),
+            holes,
+        });
+        next
     }
 
     fn starts_url(&self, at: usize) -> bool {

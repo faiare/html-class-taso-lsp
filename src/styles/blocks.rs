@@ -10,7 +10,8 @@ use crate::text::TextRange;
 /// 中をタグとして読まない要素。
 const RAW: [&str; 4] = ["style", "script", "textarea", "title"];
 
-pub fn blocks(source: &str, host: Host) -> Vec<Block> {
+/// `with_modules` なら、Vue の `module` の付いたものも含む。
+pub fn blocks(source: &str, host: Host, with_modules: bool) -> Vec<Block> {
     // 部品の名前と区別するので、大文字の `<Title>` などは当たらない。`<style />` の形で閉じられる。
     let is_component = matches!(host, Host::Vue | Host::Svelte | Host::Astro);
     let mut found = Vec::new();
@@ -39,7 +40,7 @@ pub fn blocks(source: &str, host: Host) -> Vec<Block> {
         };
         let end = end_tag(source, at, raw);
         // Vue の `module` の付いたものは、CSS Modules と同じく、`class` に名前を直に書かない。
-        if *raw == "style" && !(host == Host::Vue && tag.is_module) {
+        if *raw == "style" && (with_modules || !(host == Host::Vue && tag.is_module)) {
             let syntax = tag.lang.or(tag.kind).map_or(Some(Syntax::Css), syntax);
             found.extend(syntax.map(|syntax| Block {
                 range: TextRange::at(at, end - at),

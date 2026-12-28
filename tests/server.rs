@@ -589,3 +589,53 @@ fn failures_are_not_repeated_until_something_is_fixed() {
     assert_eq!(errors.matches("cannot use").count(), 2, "{errors}");
     assert_eq!(errors.matches("read 1 classes").count(), 2, "{errors}");
 }
+
+/// v3 の `@apply` には、同じスタイルシートのクラスも書ける。
+#[test]
+fn applied_classes_are_answered_in_stylesheets() {
+    let sheet = ".btn { color: red }\n.a { @apply btn; }\n";
+    let package = r#"{ "name": "tailwindcss", "version": "3.4.19" }"#;
+    let context = "exports.createContext = config => ({ getClassList: () => config.classes, getVariants: () => [] })";
+    let root = project(
+        "apply",
+        &[
+            ("a.css", sheet),
+            (
+                "tailwind.config.js",
+                "module.exports = { classes: ['btn-x'] }",
+            ),
+            ("node_modules/tailwindcss/package.json", package),
+            (
+                "node_modules/tailwindcss/resolveConfig.js",
+                "module.exports = x => x",
+            ),
+            (
+                "node_modules/tailwindcss/lib/lib/setupContextUtils.js",
+                context,
+            ),
+        ],
+    );
+    let path = root.join("a.css");
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open_as("css", &path, sheet);
+    let place = at(&path, 1, 14);
+    let limit = Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = client.request("textDocument/completion", &place);
+        let items = found["items"].as_array().unwrap();
+        if items.iter().any(|item| item["label"] == "btn-x") {
+            break;
+        }
+        assert!(Instant::now() < limit, "{found}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(client.defined(&path, (1, 14)), [("a.css".to_owned(), 0)]);
+    let shown = client.hover(&path, (1, 14));
+    assert!(shown.contains("color: red"), "{shown}");
+    // セレクターの上では、答えない。
+    assert_eq!(
+        client.request("textDocument/hover", &at(&path, 0, 2)),
+        Value::Null
+    );
+    client.finish();
+}

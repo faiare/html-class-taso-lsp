@@ -89,6 +89,7 @@ PIECES = [
     '@import "./card.scss";', '@use "ui";', "--x-three: 1;", "hover:", "group-hover:", "tw:", "p-4",
     '@import "./theme.css";', '@import "ui/theme.css";', ':class="[\'', "cn('", "cva(", "clsx({ ", "class:",
     "class={", "@class(['", "' => $on", "' + ", "\\'", "&#39;", "bg-[url(a:b)]", "[&>p]:", "title-", "card ",
+    "@apply ", "@apply p-", "@apply hover:p-4 card;",
 ]  # fmt: skip
 ASKED = ["completion", "completion", "completion", "hover", "definition"]
 

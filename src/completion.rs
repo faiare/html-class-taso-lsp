@@ -304,17 +304,14 @@ const TEMPLATE_MARKS: [&str; 5] = ["{{", "{!!", "{%", "<%", "<?"];
 
 /// 1 つの名前として書けて、書いた所でコードにならないか。
 fn is_plain(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if !bytes
-        .iter()
-        .all(|byte| byte.is_ascii_graphic() && !b"{<@".contains(byte))
-    {
-        let is_odd = |character: char| character.is_whitespace() || is_hidden(character);
-        return !name.contains(is_odd)
-            && !TEMPLATE_MARKS.iter().any(|mark| name.contains(mark))
-            && !has_directive(name);
+    // 2 万を超える名前を見るので、ほとんどの名前は、ここで済ませる。
+    let is_usual = |byte: &u8| byte.is_ascii_graphic() && !b"{<@".contains(byte);
+    if name.as_bytes().iter().all(is_usual) {
+        return true;
     }
-    true
+    let is_odd = |character: char| character.is_whitespace() || is_hidden(character);
+    let has_mark = TEMPLATE_MARKS.iter().any(|mark| name.contains(mark));
+    !name.contains(is_odd) && !has_mark && !has_directive(name)
 }
 
 /// Blade の `@if(…)` などを含むか。`@max-(…)` は当たらない。

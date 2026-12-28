@@ -230,23 +230,34 @@ pub fn answer_if_asked() {
     }
 }
 
-fn work(mut arguments: impl Iterator<Item = OsString>) -> Result<Catalog, Failure> {
-    let broken = |cause: &str| Failure::Broken(cause.to_owned());
-    if arguments.next().is_none_or(|version| version != VERSION) {
-        return Err(broken("the server was updated; restart it"));
-    }
-    let path = arguments.next().ok_or_else(|| broken("no entry"))?;
+fn work(arguments: impl Iterator<Item = OsString>) -> Result<Catalog, Failure> {
+    let entry = entry(arguments)?;
+    set_up_process();
     let watch = |name: &str, work: fn()| {
         let watcher = thread::Builder::new().name(name.into()).spawn(work);
         watcher.map_err(|error| Failure::Broken(format!("cannot start a thread: {error}")))
     };
     watch("parent", end_with_parent)?;
     watch("memory", limit_memory)?;
+    extract(&entry)
+}
+
+/// 渡された入口。親が別の版なら断る。
+fn entry(mut arguments: impl Iterator<Item = OsString>) -> Result<PathBuf, Failure> {
+    let broken = |cause: &str| Failure::Broken(cause.to_owned());
+    if arguments.next().is_none_or(|version| version != VERSION) {
+        return Err(broken("the server was updated; restart it"));
+    }
+    let entry = arguments.next().ok_or_else(|| broken("no entry"))?;
+    Ok(entry.into())
+}
+
+/// このプロセスの全体に効く設定。ほかのスレッドを作る前で、設定の JavaScript を動かす前に、1 度だけ呼ぶ。
+fn set_up_process() {
     // メモリの足りない機械では、親より先に終わらされるようにする。
     if cfg!(target_os = "linux") {
         std::fs::write("/proc/self/oom_score_adj", "1000").ok();
     }
-    extract(Path::new(&path))
 }
 
 /// 初めの 1 つだけを書いて終わる。

@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "公式の構文木（TypeScript と Vue）との突き合わせ。開発のときだけ使う。",
+  "dependencies": {
+    "@vue/compiler-sfc": "^3.5.0",
+    "typescript": "^5.9.0"
+  }
+}

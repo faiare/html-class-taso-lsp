@@ -1,0 +1,20 @@
+---
+import { cn } from "no";
+const html = '<p class="no">';
+const all = cn("«front matter»");
+---
+<!DOCTYPE html>
+<!-- <p class="no"> {cn("no")} -->
+<html class="«root»">
+<p class:list={["«one»", { ‹two›: on, "«three four»": off }, on && "«five»"]}>don't {all}</p>
+<img class="«void»" src=x.png>
+<p class=`«template ${on ? "«on»" : "«off»"}»` title=`class="no"`></p>
+<p class=‹plain› @click="no" x-on:click="no"></p>
+{items.map((item) => (
+  <li class={item === "no" ? "«yes»" : "«other»"}>
+    {item && <b class="«bold»">{"no"}</b>}<br class="«line»">
+  </li>
+))}
+<script>const a = clsx("«script»"); const b = '<p class="no">';</script>
+<style define:vars={{ a: "no" }}>.a { content: '<p class="no">' }</style>
+<p class="«last»"></p>

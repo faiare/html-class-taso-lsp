@@ -3,6 +3,8 @@
 //! 設定は何をするか分からない。処理系ごと落ちることも、途中で止められないこともある。そこで、自分自身を
 //! 起動して、その中で動かす。親は時間と返すものの長さを、子はメモリを見張り、超えたら子を終わらせる。
 //!
+//! 子は、設定を動かす前に、OS の機能で自分を囲う（`confine.rs`）。囲えなければ、そう知らせて続ける。
+//!
 //! 子の標準入力は、親が終わったことを知るためだけに使う。親がどう終わっても閉じる。
 
 use std::env;
@@ -10,11 +12,13 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Catalog, Failure, MAX_ANSWER, extract, runtime};
+use super::{Catalog, Failure, MAX_ANSWER, confine, extract, runtime};
 use crate::log;
 
 /// 子として起動した印。後ろに、親の版と入口のパスが続く。
@@ -42,6 +46,8 @@ const PASSED: &[&str] = if cfg!(windows) {
 pub struct Worker {
     program: PathBuf,
     time: Duration,
+    /// 囲えないことを、もう記録したか。入口ごとに繰り返さない。
+    has_noted: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -51,6 +57,7 @@ impl Worker {
         Self {
             program: program.into(),
             time: TIME,
+            has_noted: Arc::default(),
         }
     }
 
@@ -128,20 +135,32 @@ impl Worker {
         streams.iter().for_each(|read| {
             keep(read);
         });
+        let answer = answer.unwrap_or_default();
+        let (note, answer) = split_note(&answer);
+        if let Some(note) = note
+            && !self.has_noted.swap(true, Ordering::Relaxed)
+        {
+            let cause = String::from_utf8_lossy(note);
+            log::write(&format!(
+                "tailwind: extracting without a sandbox of the operating system: {cause}"
+            ));
+        }
         let errors = errors.unwrap_or_default();
         for line in String::from_utf8_lossy(&errors).lines() {
-            log::write(&format!("tailwind: {line}"));
+            // macOS が自分で書く。上の記録と同じことで、入口ごとに繰り返される。
+            if note.is_none() || !line.starts_with("sandbox initialization failed") {
+                log::write(&format!("tailwind: {line}"));
+            }
         }
         if let Some(cause) = broken {
             return Err(Failure::Broken(cause));
         }
-        let answer = answer.unwrap_or_default();
         if answer.is_empty() {
             let status = status.map_or_else(|error| error.to_string(), |status| status.to_string());
             let cause = format!("the extraction crashed ({status})");
             return Err(Failure::Broken(cause));
         }
-        let answer: Result<Catalog, Failure> = serde_json::from_slice(&answer)
+        let answer: Result<Catalog, Failure> = serde_json::from_slice(answer)
             .map_err(|error| Failure::Broken(format!("unreadable answer: {error}")))?;
         // 処理系の欠陥で、子の中の確かめが働いていないかもしれない。
         answer?.checked()
@@ -182,6 +201,14 @@ impl Stream {
             Self::Answer => MAX_ANSWER,
             Self::Errors => MAX_ERRORS,
         }
+    }
+}
+
+/// 子の標準出力の、囲えなかった理由と、結果の JSON。理由は、あるときだけ初めの行にある。JSON は改行を含まない。
+fn split_note(written: &[u8]) -> (Option<&[u8]>, &[u8]) {
+    match written.iter().position(|byte| *byte == b'\n') {
+        Some(end) => (Some(&written[..end]), &written[end + 1..]),
+        None => (None, written),
     }
 }
 
@@ -232,7 +259,12 @@ pub fn answer_if_asked() {
 
 fn work(arguments: impl Iterator<Item = OsString>) -> Result<Catalog, Failure> {
     let entry = entry(arguments)?;
-    set_up_process();
+    if let Err(cause) = set_up_process() {
+        // 設定が動く前に書く。落ちても、終わらなくても、親に届く。
+        let mut output = io::stdout().lock();
+        writeln!(output, "{}", cause.replace('\n', " ")).ok();
+        output.flush().ok();
+    }
     let watch = |name: &str, work: fn()| {
         let watcher = thread::Builder::new().name(name.into()).spawn(work);
         watcher.map_err(|error| Failure::Broken(format!("cannot start a thread: {error}")))
@@ -253,11 +285,14 @@ fn entry(mut arguments: impl Iterator<Item = OsString>) -> Result<PathBuf, Failu
 }
 
 /// このプロセスの全体に効く設定。ほかのスレッドを作る前で、設定の JavaScript を動かす前に、1 度だけ呼ぶ。
-fn set_up_process() {
+/// 返すのは、囲えなかった理由。
+pub(super) fn set_up_process() -> Result<(), String> {
     // メモリの足りない機械では、親より先に終わらされるようにする。
     if cfg!(target_os = "linux") {
         std::fs::write("/proc/self/oom_score_adj", "1000").ok();
     }
+    // 囲うと、上の設定も書けなくなる。
+    confine::confine()
 }
 
 /// 初めの 1 つだけを書いて終わる。
@@ -292,14 +327,14 @@ fn limit_memory() {
 
 /// これまでにいちばん多く使ったメモリ。分からない OS では `None`。
 #[cfg(target_os = "macos")]
-fn memory_used() -> Option<u64> {
+pub(super) fn memory_used() -> Option<u64> {
     use nix::sys::resource::{UsageWho, getrusage};
     let usage = getrusage(UsageWho::RUSAGE_SELF).ok()?;
     u64::try_from(usage.max_rss()).ok()
 }
 
 #[cfg(target_os = "linux")]
-fn memory_used() -> Option<u64> {
+pub(super) fn memory_used() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let peak = status
         .lines()
@@ -309,6 +344,6 @@ fn memory_used() -> Option<u64> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn memory_used() -> Option<u64> {
+pub(super) fn memory_used() -> Option<u64> {
     None
 }

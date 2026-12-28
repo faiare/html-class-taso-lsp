@@ -53,7 +53,67 @@ fn the_server_survives_its_children() {
     }
     let errors = client.finish();
     assert!(errors.contains("the extraction crashed"), "{errors}");
+    assert!(!errors.contains(UNCONFINED), "{errors}");
     assert!(errors.contains("tailwind: Assertion failed") || !cfg!(target_os = "macos"));
+}
+
+/// 囲えなかったときの記録。
+const UNCONFINED: &str = "without a sandbox";
+
+/// すでに囲われた中では、macOS は重ねて囲わせない。
+#[cfg(target_os = "macos")]
+#[test]
+fn a_missing_sandbox_is_reported_once() {
+    let _alone = alone();
+    let entry = configured("unconfined", "module.exports = { classes: ['one'] }");
+    let root = entry.parent().unwrap();
+    let other = root.join("inner");
+    fs::create_dir(&other).unwrap();
+    let config = "module.exports = { classes: ['two'] }";
+    fs::write(other.join("tailwind.config.js"), config).unwrap();
+
+    let mut server = Command::new("/usr/bin/sandbox-exec");
+    server.args(["-p", "(version 1)(allow default)", SERVER]);
+    let mut client = Client::start_as(server);
+    client.initialize(root, &json!({}));
+    let page = root.join("page.html");
+    client.did_open(&page, "<p class=''>");
+    let limit = Instant::now() + Duration::from_secs(10);
+    while client.completed(&page, (0, 10)).unwrap() != ["one", "two", "hover-a:"] {
+        assert!(Instant::now() < limit);
+        thread::sleep(Duration::from_millis(50));
+    }
+    let errors = client.finish();
+    assert_eq!(errors.matches(UNCONFINED).count(), 1, "{errors}");
+    assert!(!errors.contains("initialization failed"), "{errors}");
+}
+
+/// 動いている本物の子が、囲われている。
+#[cfg(target_os = "linux")]
+#[test]
+fn the_running_child_is_confined() {
+    let _alone = alone();
+    let entry = configured("confined", "for (;;) {}");
+    let mut child = Command::new(SERVER)
+        .args(["--extract", env!("CARGO_PKG_VERSION")])
+        .arg(&entry)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = format!("/proc/{}/status", child.id());
+    let limit = Instant::now() + Duration::from_secs(10);
+    // 囲うときに、いつも立てる。
+    while !fs::read_to_string(&status)
+        .unwrap()
+        .contains("NoNewPrivs:\t1")
+    {
+        assert!(Instant::now() < limit);
+        thread::sleep(Duration::from_millis(20));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
 }
 
 /// 強制終了でも、子は残らない。

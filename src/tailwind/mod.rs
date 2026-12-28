@@ -2,6 +2,7 @@
 //!
 //! クラスの知識は持たない。版ごとの違いは、すべて `js/` の中で吸収する。
 
+mod confine;
 mod runtime;
 mod script;
 mod worker;

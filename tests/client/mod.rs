@@ -33,7 +33,11 @@ impl DerefMut for Client {
 
 impl Client {
     pub fn start() -> Self {
-        let server = Command::new(env!("CARGO_BIN_EXE_html-class-taso-lsp"));
+        Self::start_as(Command::new(env!("CARGO_BIN_EXE_html-class-taso-lsp")))
+    }
+
+    /// サーバーを起動する `server` の相手。
+    pub fn start_as(server: Command) -> Self {
         Self(base::Client::start(server, "html", rules::check_use))
     }
 

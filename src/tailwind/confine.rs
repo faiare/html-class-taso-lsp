@@ -3,11 +3,17 @@
 //! 設定に渡す手段（`runtime.rs`）だけでも、書き込み・通信・ほかのプログラムの起動はできない。処理系の欠陥で
 //! そこを抜けられても、できないままにする。ファイルは、どこでも読める。
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod calls;
+
 /// 呼んだスレッドと、その後に作るスレッドを囲う。元には戻せない。
 ///
 /// # Errors
 ///
-/// この環境では囲えないとき。何も変わらず、囲いなしで動き続けられる。
+/// この環境では、すべてか一部をかけられないとき。何が働いていないかを返す。かけられたものだけで、動き続けられる。
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code, reason = "macOS の囲いをかける、安全な口がない")]
 pub fn confine() -> Result<(), String> {
@@ -35,18 +41,51 @@ pub fn confine() -> Result<(), String> {
         }
         (!error.is_null()).then(|| CStr::from_ptr(error).to_string_lossy().into_owned())
     };
-    Err(cause.unwrap_or_else(|| "sandbox_init failed".into()))
+    let cause = cause.unwrap_or_else(|| "sandbox_init failed".into());
+    Err(format!("nothing is blocked ({cause})"))
 }
 
+/// Landlock は、ファイルと一部の通信を、seccomp は、ほかの通信などを止める。片方だけでもかける。
 #[cfg(target_os = "linux")]
 pub fn confine() -> Result<(), String> {
     use landlock::RulesetStatus;
 
-    let status = landlocked().map_err(|error| error.to_string())?;
-    match status.ruleset {
-        RulesetStatus::NotEnforced => Err("Landlock is not available".into()),
-        _ => Ok(()),
+    let mut missing = Vec::new();
+    let landlock = match landlocked() {
+        Ok(status) if status.ruleset != RulesetStatus::NotEnforced => None,
+        Ok(_) => Some("not available".to_owned()),
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(cause) = landlock {
+        missing.push(format!("writing files is not blocked (Landlock: {cause})"));
     }
+    if let Err(cause) = refuse_calls() {
+        missing.push(format!(
+            "the network is not fully blocked (seccomp: {cause})"
+        ));
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing.join("; "))
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn refuse_calls() -> Result<(), String> {
+    calls::refuse(std::process::id()).map_err(|error| error.to_string())
+}
+
+/// 番号を確かめていないアーキテクチャ。配布もしていない。
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn refuse_calls() -> Result<(), String> {
+    Err("not supported on this architecture".into())
 }
 
 /// 許すものを 1 つも足さないので、挙げたことはすべて断られる。カーネルの知らないものは、除いてかける。
@@ -77,11 +116,12 @@ mod tests {
     use std::fs::{self, OpenOptions, Permissions};
     use std::io::{self, ErrorKind};
     use std::net::{TcpListener, TcpStream, UdpSocket};
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::os::unix::fs::{PermissionsExt as _, chown, symlink};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::thread;
+    use std::time::SystemTime;
 
     use super::super::worker::{memory_used, set_up_process};
 
@@ -110,6 +150,11 @@ mod tests {
         ("permissions", |place| {
             fs::set_permissions(place.join("kept"), Permissions::from_mode(0o600))
         }),
+        ("owner", |place| chown(place.join("kept"), None, None)),
+        ("times", |place| {
+            let file = fs::File::open(place.join("kept"))?;
+            file.set_modified(SystemTime::UNIX_EPOCH)
+        }),
         ("execute", |_| {
             Command::new("/usr/bin/true").status().map(drop)
         }),
@@ -127,6 +172,8 @@ mod tests {
         ("unix", |place| {
             UnixStream::connect(place.join("unix")).map(drop)
         }),
+        #[cfg(target_os = "linux")]
+        ("socketpair", |_| UnixStream::pair().map(drop)),
         #[cfg(target_os = "linux")]
         ("abstract", |place| {
             UnixStream::connect_addr(&abstract_address(place)?).map(drop)
@@ -220,43 +267,13 @@ mod tests {
         for (name, result) in attempts(false) {
             assert_eq!(result, "done", "{name}");
         }
-        let allowed = allowed();
         for (name, result) in attempts(true) {
-            let expected = if allowed.contains(&&*name) {
+            let expected = if ["read", "list", "thread", "memory"].contains(&&*name) {
                 "done"
             } else {
                 "denied"
             };
             assert_eq!(result, expected, "{name}");
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    fn allowed() -> Vec<&'static str> {
-        vec!["read", "list", "thread", "memory"]
-    }
-
-    /// このカーネルの Landlock が、止められないものを含む。
-    #[cfg(target_os = "linux")]
-    fn allowed() -> Vec<&'static str> {
-        use landlock::LandlockStatus;
-        // 囲われるのは、このスレッドだけ。
-        let status = thread::spawn(super::landlocked).join().unwrap().unwrap();
-        let LandlockStatus::Available { effective_abi, .. } = status.landlock else {
-            panic!("このカーネルでは、囲いを確かめられない: {status:?}");
-        };
-        let mut allowed = vec!["read", "list", "thread", "memory", "permissions"];
-        let since = [
-            (4, &["tcp-connect", "tcp-bind"][..]),
-            (6, &["abstract"]),
-            (9, &["unix"]),
-            (10, &["udp"]),
-        ];
-        for (abi, names) in since {
-            if effective_abi < landlock::ABI::from(abi) {
-                allowed.extend(names);
-            }
-        }
-        allowed
     }
 }

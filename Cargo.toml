@@ -44,6 +44,9 @@ nix = { version = "0.32", default-features = false, features = ["resource"] }
 # 抽出の子プロセスを囲うため。macOS では、OS の関数を直に呼ぶ。
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"
+# システムコールの番号と、フィルターをかける安全な口。
+libc = "0.2"
+seccompiler = "0.5"
 
 # 試験のクライアントと、LSP の仕様との照合。`taso-lsp-base` と同じ版にする。
 [dev-dependencies]

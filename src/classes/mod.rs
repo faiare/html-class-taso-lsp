@@ -1,13 +1,31 @@
 //! ソースの中の、クラス名の書かれた範囲。
 //!
 //! 索引もサーバーも知らない、いちばん下の層。範囲の外の位置には、このサーバーは何も答えない。
+//!
+//! タグは `markup`、JavaScript と JSX と Astro の本文は `script`、PHP と Blade の式は `php` が読む。式の
+//! どの文字列がクラス名かは、`values` が決める。
+//!
+//! 次のものは、わざと見つけない。
+//!
+//! - 変数に入れた文字列、知らない関数の引数、`{ className: "…" }` のような、ただのオブジェクト
+//! - `import { cn as x }` のように、名前を変えた関数と、`utils.cn(…)` のような、ほかのものの関数
+//! - ブロックを持つ関数の `return`（`className={() => { return "…" }}`）
+//! - `"btn-" + size` の `btn-` のような、一部しか分からない名前
+//! - Pug のテンプレート、Alpine.js の `:class`、`$attributes->merge([…])`、PHP の文字列の中の HTML
 
+mod escape;
 mod markup;
+mod php;
+mod script;
+mod values;
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 
 use crate::language::Host;
 use crate::text::TextRange;
+pub use escape::Escape;
+use script::{Dialect, Part};
 
 /// 範囲の中の書き方。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,17 +34,6 @@ pub enum Shape {
     List,
     /// 1 つの名前だけ。Svelte の `class:name` や、Vue の `{ name: … }` の引用符のない名前。
     Name,
-}
-
-/// 範囲の中の、文字の書き換え方。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Escape {
-    /// 書かれたまま。
-    None,
-    /// `&amp;` など。
-    Html,
-    /// JavaScript の文字列の `\\` など。
-    Script,
 }
 
 /// クラス名の書かれた、1 つの範囲。
@@ -104,71 +111,23 @@ impl ClassList {
     }
 }
 
-impl Escape {
-    /// 書かれた `text` の表すもの。
-    #[must_use]
-    pub fn unescape(self, text: &str) -> Cow<'_, str> {
-        match self {
-            Self::None => Cow::Borrowed(text),
-            Self::Html => markup::unescape(text),
-            Self::Script => unescape_script(text),
-        }
-    }
-
-    /// `name` を、範囲の中に書く形にしたもの。
-    #[must_use]
-    pub fn escape(self, name: &str) -> Cow<'_, str> {
-        let escaped = |special: &[char], write: fn(char) -> String| {
-            if !name.contains(special) {
-                return Cow::Borrowed(name);
-            }
-            let written = name.chars().map(|character| {
-                if special.contains(&character) {
-                    write(character)
-                } else {
-                    character.into()
-                }
-            });
-            Cow::Owned(written.collect())
-        };
-        match self {
-            Self::None => Cow::Borrowed(name),
-            Self::Html => escaped(&['&', '"', '\''], |character| {
-                let code = u32::from(character);
-                format!("&#{code};")
-            }),
-            Self::Script => escaped(&['\\', '"', '\'', '`'], |character| {
-                format!("\\{character}")
-            }),
-        }
-    }
-}
-
-/// `\` の次の文字を、そのまま読む。名前に現れない `\n` などは考えない。
-fn unescape_script(text: &str) -> Cow<'_, str> {
-    if !text.contains('\\') {
-        return Cow::Borrowed(text);
-    }
-    let mut characters = text.chars();
-    let mut written = String::with_capacity(text.len());
-    while let Some(character) = characters.next() {
-        match character {
-            '\\' => written.extend(characters.next()),
-            _ => written.push(character),
-        }
-    }
-    Cow::Owned(written)
-}
-
 /// `source` の中の、クラス名の書かれた範囲。始まりの順。式の中のものは、外側のものに重なる。
 #[must_use]
 pub fn lists(source: &str, host: Host) -> Vec<ClassList> {
+    let mut found = Vec::new();
+    let mut code = |dialect| {
+        script::scan(source, 0, Part::Code, dialect, &mut found);
+    };
     match host {
-        Host::Html | Host::Vue | Host::Svelte | Host::Astro | Host::Php => markup::lists(source),
-        // JSX も、引用符で囲んだ属性の書き方は同じ。
-        Host::ScriptWithJsx => markup::lists(source),
-        Host::Script => Vec::new(),
+        Host::Script => code(Dialect::SCRIPT),
+        Host::ScriptWithJsx => code(Dialect::JSX),
+        Host::Astro => markup::astro(source, &mut found),
+        Host::Html | Host::Vue | Host::Svelte | Host::Php => {
+            markup::lists(source, host, &mut found);
+        }
     }
+    found.sort_by_key(|list| (list.range.start, Reverse(list.range.end)));
+    found
 }
 
 /// カーソル `offset` のある範囲。重なっていれば、いちばん内側のもの。

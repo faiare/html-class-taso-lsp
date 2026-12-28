@@ -52,6 +52,14 @@ impl Folders {
         containing.min_by_key(|(_, inner)| inner.as_os_str().len())
     }
 
+    /// `path` の属するフォルダー。
+    #[must_use]
+    pub fn containing(&self, path: &Path) -> Option<&Path> {
+        let containing = self.iter().filter(|folder| path.starts_with(folder));
+        // どれも `path` の上にあるので、長いものほど内側。
+        containing.max_by_key(|folder| folder.components().count())
+    }
+
     /// `path` が、どれかのフォルダーの中で、中を見ないディレクトリの外にあるか。
     #[must_use]
     pub fn shows(&self, path: &Path) -> bool {
@@ -82,6 +90,13 @@ mod tests {
         assert_eq!(folder("/a/b/c.css"), Some("/a/b".into()));
         assert_eq!(folder("/ab/c.css"), Some("/ab".into()));
         assert_eq!(folder("/abc/c.css"), None);
+        for path in ["/a/c.css", "/a/b/c.css", "/ab/c.css", "/abc/c.css"] {
+            let path = Path::new(path);
+            assert_eq!(
+                folders.containing(path),
+                folders.split(path).map(|(at, _)| at)
+            );
+        }
     }
 
     #[test]

@@ -19,27 +19,31 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use lsp_server::{ErrorCode, Message, Notification, Request, RequestId, Response, ResponseError};
 use lsp_types::notification::{
     Cancel, DidChangeTextDocument, DidChangeWatchedFiles, DidChangeWorkspaceFolders,
-    DidCloseTextDocument, DidOpenTextDocument, Exit, Initialized, Notification as _,
+    DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument, Exit, Initialized,
+    Notification as _,
 };
 use lsp_types::request::{Initialize, RegisterCapability, Request as _, Shutdown};
-use lsp_types::{NumberOrString, Uri, VersionedTextDocumentIdentifier};
+use lsp_types::{FileChangeType, NumberOrString, Uri, VersionedTextDocumentIdentifier};
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde_json::{Value, json};
 use taso_lsp_base::text::Text;
 use taso_lsp_base::transport::{self, Incoming, Marked, Outgoing};
 
-use crate::index::{Entry, Index, Summary};
+use crate::index::Index;
 use crate::language::Language;
 use crate::locale::{Locale, localized};
 use crate::page::Page;
-use crate::project::{is_indexed, load, reload, summarize};
-use crate::tailwind::{self, Catalog, Failure};
+use crate::project::{
+    Changes, Extracted, Opened, Update, extract, installed, is_indexed, load, reload,
+};
+use crate::tailwind::Failure;
 use query::{Answer, Asked, Client, Document, Query, Snapshot, error};
 
 /// 入れ子の深いファイルでも足りるように、広めに取る。
@@ -51,21 +55,27 @@ const RESPONDERS: usize = 2;
 /// ファイルの変更を知らせてもらう登録の印。登録の要求の番号にも使う。
 const WATCHING: &str = "html-class-taso-lsp/watching";
 
+/// Tailwind の入口に関わる変更が、これだけ途切れたら抽出し直す。`npm install` などでは、次々に届く。
+const QUIET: Duration = Duration::from_millis(300);
+/// 途切れなくても、初めの変更からこれだけ経ったら抽出し直す。
+const LONGEST: Duration = Duration::from_secs(5);
+
 /// メインループが受け取るもの。
 enum Event {
     Message(Incoming),
     /// 標準入力が閉じた。
     Disconnected,
     Indexed(Box<Index>),
-    Reloaded(Vec<(PathBuf, Option<Summary>)>),
+    Reloaded(Update),
     /// Tailwind の入口の抽出が終わった。
     Extracted {
         entry: PathBuf,
-        result: Result<Catalog, Failure>,
+        extracted: Extracted,
     },
     Answered {
         ticket: u64,
-        answer: Result<Answer, ResponseError>,
+        /// 索引を待つなら `None`。
+        answer: Result<Option<Answer>, ResponseError>,
     },
 }
 
@@ -134,15 +144,23 @@ fn serve(
         return Ok(ExitCode::FAILURE);
     };
     let mut server = Server::new(&params, events, outgoing)?;
-    let result = capabilities::initialize_result(server.client, server.has_folders);
+    let result =
+        capabilities::initialize_result(server.client, server.has_folders, server.sends_saves);
     server.respond(id, Ok(result.to_string()));
     server.start_indexing();
     loop {
-        let Ok(event) = incoming.recv() else {
-            return Ok(ExitCode::FAILURE);
+        let event = match server.wakes_in() {
+            None => incoming.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(rest) => incoming.recv_timeout(rest),
         };
-        if let Some(code) = server.handle(event) {
-            return Ok(code);
+        match event {
+            Ok(event) => {
+                if let Some(code) = server.handle(event) {
+                    return Ok(code);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => server.start_extracting(),
+            Err(RecvTimeoutError::Disconnected) => return Ok(ExitCode::FAILURE),
         }
     }
 }
@@ -196,6 +214,8 @@ struct Pending {
     needs: u64,
     /// 答えを作り始めたときの状態の版。待っていれば `None`。
     revision: Option<u64>,
+    /// クラス名の中を尋ねていて、索引が要ると分かったか。
+    needs_index: bool,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -221,15 +241,21 @@ struct Server {
     applied: u64,
     /// 読んでいる回。1 度に 1 つずつ読み、古い内容で上書きしない。
     reading: Option<u64>,
-    /// 次の回で読み直すパス。
-    changed: Vec<PathBuf>,
+    /// 次の回で読み直すもの。
+    changes: Changes,
 
     /// 知らせてほしいファイルの登録を、相手が受け付けるか。
     registers_watchers: bool,
-    /// 抽出している入口。
-    extracting: Option<PathBuf>,
+    /// 抽出しているか。
+    is_extracting: bool,
+    /// 抽出の間に変わったもの。どのファイルを使うかは、終わるまで分からない。
+    changed_meanwhile: HashSet<PathBuf>,
+    /// 待っている入口の、変更の届いた初めと終わりの時刻。すぐに抽出してよければ `None`。
+    disturbed: Option<(Instant, Instant)>,
     /// 作業フォルダーを、相手が扱うか。
     has_folders: bool,
+    /// 文書の保存を、相手が知らせてくるか。
+    sends_saves: bool,
     shut_down: bool,
 }
 
@@ -256,10 +282,13 @@ impl Server {
             received: 0,
             applied: 0,
             reading: None,
-            changed: Vec::new(),
+            changes: Changes::default(),
             registers_watchers: workspace["didChangeWatchedFiles"]["dynamicRegistration"] == true,
-            extracting: None,
+            is_extracting: false,
+            changed_meanwhile: HashSet::new(),
+            disturbed: None,
             has_folders: workspace["workspaceFolders"] == true,
+            sends_saves: capabilities["textDocument"]["synchronization"]["didSave"] == true,
             shut_down: false,
         })
     }
@@ -278,8 +307,8 @@ impl Server {
             },
             Event::Disconnected => return Some(self.exit_code()),
             Event::Indexed(index) => self.indexed(*index),
-            Event::Reloaded(files) => self.reloaded(files),
-            Event::Extracted { entry, result } => self.extracted(&entry, result),
+            Event::Reloaded(update) => self.reloaded(update),
+            Event::Extracted { entry, extracted } => self.extracted(&entry, extracted),
             Event::Answered { ticket, answer } => self.answered(ticket, answer),
         }
         None
@@ -338,15 +367,14 @@ impl Server {
                 self.shut_down = true;
                 Ok(Asked::Known(Value::Null))
             }
-            _ => query::read(method, request.params, &self.snapshot, self.client.encoding)
-                .unwrap_or_else(|| {
-                    let message = localized!(
-                        self.client.locale,
-                        "Unsupported request: {method}",
-                        "扱わない要求: {method}"
-                    );
-                    Err(error(ErrorCode::MethodNotFound, &message))
-                }),
+            _ => query::read(method, request.params, &self.snapshot).unwrap_or_else(|| {
+                let message = localized!(
+                    self.client.locale,
+                    "Unsupported request: {method}",
+                    "扱わない要求: {method}"
+                );
+                Err(error(ErrorCode::MethodNotFound, &message))
+            }),
         };
         match asked {
             Ok(Asked::Query(query)) => self.start(id, query),
@@ -365,6 +393,7 @@ impl Server {
                 query,
                 needs: self.received,
                 revision: None,
+                needs_index: false,
                 cancelled: Arc::default(),
             },
         );
@@ -372,9 +401,13 @@ impl Server {
     }
 
     /// 待っていた変更が索引に入った要求の、答えを作り始める。
+    ///
+    /// ほかの言語サーバーと一緒に使われるので、クラス名の外を尋ねたものには、索引を待たずに答える。外か
+    /// どうかは文書を読むと分かるが、時間がかかりうるので、これも別のスレッドで確かめる。
     fn start_ready(&mut self) {
         for (ticket, request) in &mut self.requests {
-            if request.revision.is_some() || request.needs > self.applied {
+            let has_index = request.needs <= self.applied;
+            if request.revision.is_some() || request.needs_index && !has_index {
                 continue;
             }
             request.revision = Some(self.revision);
@@ -386,7 +419,7 @@ impl Server {
             let events = self.events.clone();
             self.responders.spawn(move || {
                 let answer = guarded(client.locale, || {
-                    query.answer(&snapshot, client, &cancelled)
+                    query.answer(&snapshot, client, has_index, &cancelled)
                 });
                 // 写しを先に手放し、メインループが索引を複製せずに書き換えられるようにする。
                 drop(snapshot);
@@ -396,20 +429,21 @@ impl Server {
         }
     }
 
-    fn answered(&mut self, ticket: u64, answer: Result<Answer, ResponseError>) {
+    fn answered(&mut self, ticket: u64, answer: Result<Option<Answer>, ResponseError>) {
         // 取り消したか、内容が変わったもの。応え終えている。
         let Some(request) = self.requests.get_mut(&ticket) else {
             return;
         };
-        if request.revision != Some(self.revision) {
-            // ほかのファイルが変わった。尋ねられた位置は変わらないので、作り直す。
+        let answer = answer.transpose();
+        if answer.is_none() || request.revision != Some(self.revision) {
+            // 索引を待つか、ほかのファイルが変わった。尋ねられた位置は変わらないので、作り直す。
+            request.needs_index |= answer.is_none();
             request.revision = None;
             request.cancelled = Arc::default();
             return self.start_ready();
         }
-        if let Some(request) = self.requests.remove(&ticket) {
-            let answer = answer.map(|Answer(result)| result);
-            self.respond(request.id, answer);
+        if let Some((request, answer)) = self.requests.remove(&ticket).zip(answer) {
+            self.respond(request.id, answer.map(|Answer(result)| result));
         }
     }
 
@@ -490,15 +524,21 @@ impl Server {
                         .is_some()
                 {
                     self.content_changed(&path);
-                    self.reload([path]);
+                    self.reload([], self.is_shared(&path).then_some(path));
                 }
+            }
+            DidSaveTextDocument::METHOD => {
+                let uri = params::<DidSaveTextDocument>(sent)?.text_document.uri;
+                let path = uri::to_path(&uri).into_iter();
+                self.files_changed(path.map(|path| (path, true)).collect());
             }
             DidChangeWatchedFiles::METHOD => {
                 let changes = params::<DidChangeWatchedFiles>(sent)?.changes;
-                let paths = changes
-                    .iter()
-                    .filter_map(|change| uri::to_path(&change.uri));
-                self.files_changed(paths.collect());
+                let changes = changes.iter().filter_map(|change| {
+                    let is_there = change.typ != FileChangeType::DELETED;
+                    Some((uri::to_path(&change.uri)?, is_there))
+                });
+                self.files_changed(changes.collect());
             }
             DidChangeWorkspaceFolders::METHOD => {
                 let event = params::<DidChangeWorkspaceFolders>(sent)?.event;
@@ -524,7 +564,7 @@ impl Server {
             return;
         };
         let before = self.snapshot.documents.get(&path);
-        let before = before.map(|document| &document.text);
+        let before = before.map(|document| &*document.text);
         let Some(text) = edit(before) else {
             return;
         };
@@ -539,22 +579,22 @@ impl Server {
         let Some(language) = Language::of(&path) else {
             return;
         };
-        let page = Page::new(text.as_str(), language);
-        // 答えを作っている間は、書き換えるときに索引が複製される。要らないときは触れない。
-        if is_shared(&self.snapshot, &path)
-            && let Some(summary) = summarize(&path, &page.source)
-        {
-            Arc::make_mut(&mut self.snapshot.index).apply([(path.clone(), Some(summary))]);
-        }
         let document = Document {
             uri: uri.clone(),
             version,
-            text,
-            page: Arc::new(page),
+            page: Arc::new(Page::new(text.as_str(), language)),
+            text: Arc::new(text),
         };
         Arc::make_mut(&mut self.snapshot.documents).insert(path.clone(), document);
         self.content_changed(&path);
-        self.start_extracting();
+        // 大きなスタイルシートを読む間、ほかの要求を待たせない。
+        self.reload(self.is_shared(&path).then_some(path), []);
+    }
+
+    /// ほかのファイルからも使われるもの。索引に入れる。
+    fn is_shared(&self, path: &Path) -> bool {
+        let index = &self.snapshot.index;
+        is_indexed(path) && index.folders().shows(path) || index.imports(path)
     }
 
     /// 開いているファイルの内容が変わった。前の内容の位置を尋ねた要求には、もう答えられない。
@@ -574,22 +614,22 @@ impl Server {
         self.reading = Some(self.received);
         let events = self.events.clone();
         self.background.spawn(move || {
-            let index = Box::new(load(folders));
-            events.send(Event::Indexed(index)).ok();
+            // 落ちても、開いている文書の中だけのことには答える。
+            let index = catch_unwind(AssertUnwindSafe(|| load(folders))).unwrap_or_default();
+            events.send(Event::Indexed(Box::new(index))).ok();
         });
     }
 
     fn indexed(&mut self, mut index: Index) {
         index.set_folders(self.snapshot.index.folders().clone());
-        // 開いている文書は、ディスクより優先する。
-        let documents = self.snapshot.documents.iter();
-        let opened = documents.filter(|(path, _)| is_shared(&self.snapshot, path));
-        let opened = opened.filter_map(|(path, document)| {
-            Some((path.clone(), Some(summarize(path, &document.page.source)?)))
-        });
-        index.apply(opened.collect::<Vec<_>>());
         self.snapshot.index = Arc::new(index);
+        self.snapshot_changed();
+        // 読み込まれているだけのファイルは、索引ができるまで分からない。
+        let documents = self.snapshot.documents.keys();
+        let imported = documents.filter(|path| self.snapshot.index.imports(path));
+        let imported: Vec<_> = imported.cloned().collect();
         self.finish_reading();
+        self.reload(imported, []);
     }
 
     /// 索引に関わるファイルの変更を、知らせるように頼む。断られても、開いたファイルの変更は分かる。
@@ -602,6 +642,8 @@ impl Server {
             { "globPattern": "**/*.{css,scss,less}" },
             // Tailwind の設定は、ほかのファイルを読み込める。
             { "globPattern": "**/*.{js,cjs,mjs,ts,cts,mts,json}" },
+            // 依存パッケージを入れ直した印。`package-lock.json` は、上に含まれる。
+            { "globPattern": "**/{pnpm-lock.yaml,yarn.lock,bun.lock,bun.lockb,.modules.yaml,.yarn-state.yml}" },
             // ディレクトリごと消えると、中のファイルは知らされないことがある。
             { "globPattern": "**", "kind": 4 },
         ]);
@@ -616,21 +658,46 @@ impl Server {
         ));
     }
 
-    /// ディスクのファイルが変わった。
-    fn files_changed(&mut self, paths: Vec<PathBuf>) {
+    /// ディスクのファイルが変わった。組の片方は、消えたのでないか。
+    ///
+    /// `npm install` やブランチの切り替えでは、何万も届く。ディスクは見ず、1 つごとの手間も、索引の大きさに
+    /// よらないようにする。
+    fn files_changed(&mut self, changes: Vec<(PathBuf, bool)>) {
         let index = &self.snapshot.index;
-        let is_known = |changed: &Path| {
-            // 消えたディレクトリの下のものも含む。
-            let mut files = index.files();
-            files.any(|(path, _)| path.starts_with(changed))
+        let has_missing = index.imported().has_missing;
+        // 今の回で読んでいるものは、まだ索引にない。消えたのなら、読んだ後に消す。
+        let is_reading = self.reading.is_some();
+        let is_wanted = |path: &Path, is_there: bool| {
+            // 知らない種類の名前は、ディレクトリかもしれない。
+            let is_shown =
+                (is_indexed(path) || Language::of(path).is_none()) && index.folders().shows(path);
+            // `node_modules` に、読み込めなかったものができたかもしれない。
+            let is_import = (has_missing && is_there || is_reading) && is_indexed(path);
+            is_shown && (is_there || is_reading)
+                || is_import
+                || installed(path).is_some()
+                || index.knows(path)
         };
-        let wanted = paths.iter().filter(|path| {
-            let is_new = is_indexed(path) || path.is_dir();
-            is_new && index.folders().shows(path) || is_known(path)
-        });
-        let wanted: Vec<_> = wanted.cloned().collect();
-        self.expire(&paths);
-        self.reload(wanted);
+        let wanted = changes
+            .iter()
+            .filter(|(path, is_there)| is_wanted(path, *is_there));
+        let wanted: Vec<_> = wanted.map(|(path, _)| path.clone()).collect();
+
+        let paths: HashSet<&Path> = changes.iter().map(|(path, _)| path.as_path()).collect();
+        let directories: HashSet<&Path> = paths.iter().filter_map(|path| installed(path)).collect();
+        let directories: Vec<_> = directories.into_iter().collect();
+        if index.entries().next().is_some()
+            && Arc::make_mut(&mut self.snapshot.index).expire(&paths, &directories)
+        {
+            let now = Instant::now();
+            let first = self.disturbed.map_or(now, |(first, _)| first);
+            self.disturbed = Some((first, now));
+        }
+        if self.is_extracting {
+            let paths = changes.into_iter().map(|(path, _)| path);
+            self.changed_meanwhile.extend(paths);
+        }
+        self.reload([], wanted);
     }
 
     /// 作業フォルダーを足し引きし、除いたものと加えたものの下を読み直す。
@@ -641,47 +708,57 @@ impl Server {
         }
         Arc::make_mut(&mut self.snapshot.index).set_folders(folders);
         self.snapshot_changed();
-        self.reload(removed.iter().chain(added).cloned());
+        self.reload([], removed.iter().chain(added).cloned());
     }
 
-    /// `paths` をディスクから読み直す。
-    fn reload(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        let before = self.changed.len();
-        self.changed.extend(paths);
-        if self.changed.len() > before {
+    /// 開いている文書の編集 `edited` と、ディスクの変わった `stored` を、索引に入れる。
+    fn reload(
+        &mut self,
+        edited: impl IntoIterator<Item = PathBuf>,
+        stored: impl IntoIterator<Item = PathBuf>,
+    ) {
+        let (mut edited, mut stored) =
+            (edited.into_iter().peekable(), stored.into_iter().peekable());
+        if edited.peek().is_some() || stored.peek().is_some() {
+            self.changes.edited.extend(edited);
+            self.changes.stored.extend(stored);
             self.received += 1;
             self.start_reading();
         }
     }
 
     fn start_reading(&mut self) {
-        if self.reading.is_some() || self.changed.is_empty() {
+        if self.reading.is_some() || self.changes.is_empty() {
             return;
         }
         self.reading = Some(self.received);
-        let changed: HashSet<PathBuf> = self.changed.drain(..).collect();
+        let changes = std::mem::take(&mut self.changes);
+        let documents = self.snapshot.documents.iter();
+        let opened = documents
+            .filter(|(_, document)| matches!(document.page.language, Language::Style(_)))
+            .map(|(path, document)| (path.clone(), document.page.clone()));
+        let opened: Opened = opened.collect();
         let index = self.snapshot.index.clone();
         let events = self.events.clone();
         self.background.spawn(move || {
-            let files = reload(&index, &changed);
+            // 落ちても、次の回と、待っている要求を止めない。
+            let update = catch_unwind(AssertUnwindSafe(|| reload(&index, &changes, &opened)));
             // 写しを先に手放し、メインループが索引を複製せずに書き換えられるようにする。
             drop(index);
-            events.send(Event::Reloaded(files)).ok();
+            events
+                .send(Event::Reloaded(update.unwrap_or_default()))
+                .ok();
         });
     }
 
-    fn reloaded(&mut self, mut files: Vec<(PathBuf, Option<Summary>)>) {
-        // 開いている文書は、ディスクより優先する。
-        files.retain(|(path, _)| {
-            let is_open = self.snapshot.documents.contains_key(path);
-            !is_open || !is_shared(&self.snapshot, path)
-        });
-        Arc::make_mut(&mut self.snapshot.index).apply(files);
+    fn reloaded(&mut self, update: Update) {
+        if update.apply(Arc::make_mut(&mut self.snapshot.index)) {
+            self.snapshot_changed();
+        }
         self.finish_reading();
     }
 
     fn finish_reading(&mut self) {
-        self.snapshot_changed();
         if let Some(read) = self.reading.take() {
             self.applied = read;
         }
@@ -692,48 +769,43 @@ impl Server {
 
     // Tailwind の抽出。
 
-    /// 変わった `paths` を使う入口を、抽出し直す。
-    fn expire(&mut self, paths: &[PathBuf]) {
-        let paths: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
-        let is_outdated = |path: &Path, entry: &Entry| {
-            let files = entry.catalog.iter().flat_map(|catalog| &catalog.files);
-            // 失敗した入口は、何を直せばよいか分からないので、いつでも試し直す。
-            entry.catalog.is_none()
-                || paths.contains(path)
-                || files.map(PathBuf::as_path).any(|file| paths.contains(file))
-        };
-        let index = &self.snapshot.index;
-        if index
-            .entries()
-            .any(|(path, entry)| is_outdated(path, entry))
-        {
-            Arc::make_mut(&mut self.snapshot.index).expire(is_outdated);
-            self.start_extracting();
-        }
+    /// 変更が途切れるのを待っている入口を、抽出し始めるまでの時間。待っていなければ `None`。
+    fn wakes_in(&self) -> Option<Duration> {
+        let (first, last) = self.disturbed.filter(|_| !self.is_extracting)?;
+        let due = (last + QUIET).min(first + LONGEST);
+        Some(due.saturating_duration_since(Instant::now()))
     }
 
     /// 待っている入口があれば、1 つを抽出し始める。
     fn start_extracting(&mut self) {
-        if self.extracting.is_some() || self.shut_down {
+        let is_early = self.wakes_in().is_some_and(|rest| !rest.is_zero());
+        if self.is_extracting || self.shut_down || is_early {
             return;
         }
         let mut entries = self.snapshot.index.entries();
         let Some((entry, _)) = entries.find(|(_, entry)| entry.is_pending) else {
+            self.disturbed = None;
             return;
         };
         let entry = entry.to_owned();
         drop(entries);
         // 抽出の間に届いた変更は、終わった後にもう 1 度抽出させる。
         Arc::make_mut(&mut self.snapshot.index).started(&entry);
-        self.extracting = Some(entry.clone());
+        self.is_extracting = true;
+        self.disturbed = None;
+        let folders = self.snapshot.index.folders().clone();
         let events = self.events.clone();
         self.extractor.spawn(move || {
-            let result = tailwind::extract(&entry);
-            events.send(Event::Extracted { entry, result }).ok();
+            let extracted = catch_unwind(AssertUnwindSafe(|| extract(&entry, &folders)));
+            let extracted = extracted.unwrap_or_else(|_| Extracted {
+                result: Err(Failure::Broken("the extraction panicked".into())),
+                files: vec![entry.clone()],
+            });
+            events.send(Event::Extracted { entry, extracted }).ok();
         });
     }
 
-    fn extracted(&mut self, entry: &Path, result: Result<Catalog, Failure>) {
+    fn extracted(&mut self, entry: &Path, Extracted { result, files }: Extracted) {
         let shown = entry.display();
         match &result {
             Ok(catalog) => eprintln!(
@@ -743,17 +815,14 @@ impl Server {
             ),
             Err(failure) => eprintln!("cannot use {shown}: {failure}"),
         }
-        self.extracting = None;
+        self.is_extracting = false;
         let index = Arc::make_mut(&mut self.snapshot.index);
-        index.extracted(entry, result.ok().map(Arc::new));
+        index.extracted(entry, result.ok().map(Arc::new), files);
+        let changed = std::mem::take(&mut self.changed_meanwhile);
+        index.expire(&changed.iter().map(PathBuf::as_path).collect(), &[]);
         self.snapshot_changed();
         self.start_extracting();
     }
-}
-
-/// ほかのファイルからも使われるもの。索引に入れる。
-fn is_shared(snapshot: &Snapshot, path: &Path) -> bool {
-    is_indexed(path) && snapshot.index.folders().shows(path)
 }
 
 fn pool(name: &'static str, threads: usize) -> io::Result<ThreadPool> {

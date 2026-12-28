@@ -1,28 +1,103 @@
-//! 作業フォルダーのスタイルシートと Tailwind の入口を集めて、索引に入れる。
+//! 作業フォルダーのスタイルシートと Tailwind の入口と、そこから読み込まれるファイルを集めて、索引に入れる。
 
-use std::collections::HashSet;
+mod imports;
+mod mentions;
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rayon::Scope;
 use rayon::prelude::*;
 
 use crate::folders::{Folders, is_skipped};
-use crate::index::{Index, Summary};
-use crate::language::Language;
-use crate::styles;
-use crate::tailwind;
+use crate::index::{Imported, Index, Summary};
+use crate::language::{Language, Syntax};
+use crate::page::Page;
+use crate::styles::{self, Sheet};
+use crate::tailwind::{self, Catalog, Failure};
+use imports::Places;
 
 /// 読むファイルの大きさの上限。
 const MAX_SIZE: u64 = 16 << 20;
 
+/// 依存パッケージを入れ終えると変わるファイル。`node_modules` の中に書くものと、その隣に書くもの。
+const INSTALLED_INSIDE: [&str; 3] = [".package-lock.json", ".modules.yaml", ".yarn-state.yml"];
+const INSTALLED_BESIDE: [&str; 6] = [
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+];
+
+/// 開いているスタイルシート。
+pub type Opened = HashMap<PathBuf, Arc<Page>>;
+
+/// 読み直すもの。
+#[derive(Clone, Debug, Default)]
+pub struct Changes {
+    /// 開いている文書の、編集した内容。
+    pub edited: HashSet<PathBuf>,
+    /// ディスクの内容。ディレクトリなら、その下のすべて。
+    pub stored: HashSet<PathBuf>,
+}
+
+impl Changes {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.edited.is_empty() && self.stored.is_empty()
+    }
+}
+
+/// 読み直した結果。
+#[derive(Clone, Debug, Default)]
+pub struct Update {
+    /// もうないものは `None`。
+    pub files: Vec<(PathBuf, Option<Arc<Summary>>)>,
+    /// 変わりうるときだけ。
+    pub imported: Option<Imported>,
+}
+
+impl Update {
+    /// `index` に入れる。変わったかもしれなければ真。
+    pub fn apply(self, index: &mut Index) -> bool {
+        let is_changed = index.apply(self.files) || self.imported.is_some();
+        if let Some(imported) = self.imported {
+            index.set_imported(imported);
+        }
+        is_changed
+    }
+}
+
 /// 索引に入れるファイルか。開いているだけのファイルは、ここに当たらなくても答える。
 #[must_use]
 pub fn is_indexed(path: &Path) -> bool {
-    matches!(Language::of(path), Some(Language::Style(_))) || tailwind::is_config(path)
+    syntax(path).is_some() || tailwind::is_config(path)
+}
+
+fn syntax(path: &Path) -> Option<Syntax> {
+    match Language::of(path) {
+        Some(Language::Style(syntax)) => Some(syntax),
+        _ => None,
+    }
+}
+
+/// `path` が依存パッケージを入れ直した印なら、その `node_modules` のあるディレクトリ。
+#[must_use]
+pub fn installed(path: &Path) -> Option<&Path> {
+    let name = path.file_name().and_then(OsStr::to_str)?;
+    let directory = path.parent()?;
+    if INSTALLED_INSIDE.contains(&name) {
+        directory.parent()
+    } else {
+        INSTALLED_BESIDE.contains(&name).then_some(directory)
+    }
 }
 
 /// ファイルの内容。読めないか、[`MAX_SIZE`] を超えるなら `None`。UTF-8 でない所は、置き換え文字にする。
@@ -45,38 +120,42 @@ pub fn read(path: &Path) -> Option<String> {
     })
 }
 
-/// 索引に入れる要約。入れないものと、読み取りが落ちたものは `None`。
-#[must_use]
-pub fn summarize(path: &Path, source: &str) -> Option<Summary> {
-    if tailwind::is_config(path) {
-        return Some(Summary::default());
-    }
-    let Some(Language::Style(syntax)) = Language::of(path) else {
-        return None;
-    };
+/// スタイルシートの要約。読み取りが落ちたものは空。
+fn sheet(source: &str, syntax: Syntax) -> Sheet {
     // 1 つのファイルのために、ほかを巻き込まない。落ちた場所は標準エラーに出る。
-    let sheet = catch_unwind(AssertUnwindSafe(|| styles::read(source, syntax))).ok()?;
-    Some(Summary { sheet })
+    catch_unwind(AssertUnwindSafe(|| styles::read(source, syntax))).unwrap_or_default()
+}
+
+/// ディスクのファイルの要約。読めないものと、索引に入れないものは `None`。
+fn stored(path: &Path) -> Option<Summary> {
+    let sheet = match syntax(path) {
+        Some(syntax) => sheet(&read(path)?, syntax),
+        None if tailwind::is_config(path) && path.is_file() => Sheet::default(),
+        None => return None,
+    };
+    let is_entry = tailwind::is_entry(path, &sheet);
+    Some(Summary { sheet, is_entry })
 }
 
 /// 作業フォルダーの索引を作る。
 #[must_use]
 pub fn load(folders: Folders) -> Index {
-    let mut found = Vec::new();
-    for folder in folders.iter() {
-        found.append(&mut find_below(folder));
-    }
+    let changes = Changes {
+        stored: folders.iter().map(Path::to_owned).collect(),
+        ..Changes::default()
+    };
     let mut index = Index::new(folders);
-    index.apply(summarize_all(found));
+    let update = reload(&index, &changes, &Opened::new());
+    update.apply(&mut index);
     index
 }
 
-/// `paths` を読み直した結果。もうないものは `None`。消えたディレクトリの下のものも含む。
+/// `changes` を読み直した結果。開いている文書は、ディスクの内容より `opened` を優先する。
 #[must_use]
-pub fn reload(index: &Index, paths: &HashSet<PathBuf>) -> Vec<(PathBuf, Option<Summary>)> {
+pub fn reload(index: &Index, changes: &Changes, opened: &Opened) -> Update {
     let folders = index.folders();
     let mut found = Vec::new();
-    for path in paths {
+    for path in &changes.stored {
         let inner = folders.iter().filter(|folder| folder.starts_with(path));
         for folder in inner {
             found.append(&mut find_below(folder));
@@ -92,23 +171,74 @@ pub fn reload(index: &Index, paths: &HashSet<PathBuf>) -> Vec<(PathBuf, Option<S
             _ => {}
         }
     }
-    let read = summarize_all(found);
-    let known: HashSet<&Path> = read.iter().map(|(path, _)| path.as_path()).collect();
-    let is_changed = |path: &Path| path.ancestors().any(|above| paths.contains(above));
-    let gone = index.files().map(|(path, _)| path);
-    let gone = gone.filter(|path| is_changed(path) && !known.contains(path));
-    let gone: Vec<_> = gone.map(|path| (path.to_owned(), None)).collect();
-    read.into_iter().chain(gone).collect()
+    let is_stored = |path: &Path| path.ancestors().any(|above| changes.stored.contains(above));
+    // 保存していない文書は、ディスクになくてもよい。
+    let edited = opened
+        .keys()
+        .filter(|path| folders.shows(path) && (changes.edited.contains(*path) || is_stored(path)));
+    found.extend(edited.cloned());
+    found.sort_unstable();
+    found.dedup();
+
+    let read = found.into_par_iter().filter_map(|path| {
+        let page = opened
+            .get(&path)
+            .and_then(|page| Some((page, syntax(&path)?)));
+        let summary = match page {
+            None => stored(&path)?,
+            Some((page, syntax)) => Summary {
+                sheet: sheet(&page.source, syntax),
+                is_entry: if is_stored(&path) {
+                    stored(&path).is_some_and(|summary| summary.is_entry)
+                } else {
+                    index.file(&path).is_some_and(|known| known.is_entry)
+                },
+            },
+        };
+        Some((path, Some(Arc::new(summary))))
+    });
+    let mut files: Vec<(PathBuf, Option<Arc<Summary>>)> = read.collect();
+    let known: HashSet<&Path> = files.iter().map(|(path, _)| path.as_path()).collect();
+    let gone = changes.stored.iter();
+    let gone = gone.flat_map(|path| index.files_below(path));
+    let gone = gone.filter(|path| !known.contains(path));
+    let gone: HashSet<PathBuf> = gone.map(Path::to_owned).collect();
+    files.extend(gone.into_iter().map(|path| (path, None)));
+
+    let imported = is_import_affected(index, changes, &files).then(|| {
+        let mut index = index.clone();
+        index.apply(files.iter().cloned());
+        imports::follow(&index, changes, opened)
+    });
+    Update { files, imported }
 }
 
-fn summarize_all(mut paths: Vec<PathBuf>) -> Vec<(PathBuf, Option<Summary>)> {
-    paths.sort_unstable();
-    paths.dedup();
-    let read = paths.into_par_iter().filter_map(|path| {
-        let summary = summarize(&path, &read(&path)?)?;
-        Some((path, Some(summary)))
-    });
-    read.collect()
+/// 読み込まれるファイルが、変わりうるか。
+fn is_import_affected(
+    index: &Index,
+    changes: &Changes,
+    files: &[(PathBuf, Option<Arc<Summary>>)],
+) -> bool {
+    fn targets(summary: Option<&Summary>) -> impl Iterator<Item = &str> {
+        let imports = summary
+            .into_iter()
+            .flat_map(|summary| &summary.sheet.imports);
+        imports.map(|import| &*import.target)
+    }
+    let has_missing = index.imported().has_missing;
+    changes.edited.iter().any(|path| index.imports(path))
+        || changes.stored.iter().any(|path| {
+            let mut folders = index.folders().iter();
+            index.imports(path)
+                || has_missing && syntax(path).is_some()
+                || installed(path).is_some()
+                || folders.any(|folder| folder.starts_with(path))
+        })
+        || files.iter().any(|(path, summary)| {
+            let known = index.file(path);
+            // なくなったファイルを、ほかの作業フォルダーから読み込んでいるかもしれない。
+            summary.is_none() || !targets(known).eq(targets(summary.as_deref()))
+        })
 }
 
 /// `directory` の下の、索引に入れるファイル。シンボリックリンクはたどらない。読めないディレクトリは飛ばす。
@@ -142,4 +272,27 @@ fn collect<'scope>(directory: &Path, found: &'scope Mutex<Vec<PathBuf>>, scope: 
     }
     let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
     found.append(&mut files);
+}
+
+/// 抽出の結果と、変わったら抽出し直すファイル。
+#[derive(Clone, Debug)]
+pub struct Extracted {
+    pub result: Result<Catalog, Failure>,
+    pub files: Vec<PathBuf>,
+}
+
+/// 入口 `path` の Tailwind を動かす。時間がかかるので、裏のスレッドで呼ぶ。
+#[must_use]
+pub fn extract(path: &Path, folders: &Folders) -> Extracted {
+    let result = tailwind::extract(path);
+    let files = match &result {
+        Ok(catalog) => {
+            // 一覧にあるのは、リンクをたどった先のパス。知らされるのは、作業フォルダーの中のパス。
+            let places = Places::new(folders);
+            let files = catalog.files.iter();
+            files.map(|file| places.name(file)).collect()
+        }
+        Err(_) => mentions::causes(path),
+    };
+    Extracted { result, files }
 }

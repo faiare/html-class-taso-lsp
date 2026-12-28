@@ -1,0 +1,11 @@
+{
+  "name": "tailwindcss",
+  "version": "4.9.0",
+  "style": "index.css",
+  "exports": {
+    ".": { "style": "./index.css", "require": "./dist/lib.js" },
+    "./package.json": "./package.json",
+    "./theme": "./theme.css",
+    "./theme.css": "./theme.css"
+  }
+}

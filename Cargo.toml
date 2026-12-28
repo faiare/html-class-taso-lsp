@@ -30,6 +30,7 @@ rquickjs = { version = "0.15", features = ["loader"] }
 # TypeScript の設定とプラグインの変換。0.x なので版を固定し、上げるときは Node.js の結果と照合する。
 oxc_allocator = "=0.165.1"
 oxc_codegen = "=0.165.1"
+oxc_diagnostics = "=0.165.1"
 oxc_parser = "=0.165.1"
 oxc_semantic = "=0.165.1"
 oxc_span = "=0.165.1"

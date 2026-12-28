@@ -108,3 +108,24 @@ jobs:
           path: target/bundle/*.tar.gz
           if-no-files-found: error
           retention-days: 7
+
+  # 本物の Tailwind から、Node.js で取り出した一覧との照合。
+  oracle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Install every version of Tailwind CSS
+        working-directory: tools/oracle/tailwind
+        run: |
+          for lock in */package-lock.json; do
+            (cd "$(dirname "$lock")" && npm ci --ignore-scripts --legacy-peer-deps --no-audit --no-fund)
+          done
+      - run: cargo build --locked --release --example extract
+      - run: node tools/oracle/tailwind/compare.mjs

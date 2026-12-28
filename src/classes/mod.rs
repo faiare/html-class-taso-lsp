@@ -103,6 +103,27 @@ impl ClassList {
         Some(TextRange::at(offset as usize - left, left + right))
     }
 
+    /// `name` を、`source` の中のこの範囲に書く形にしたもの。
+    #[must_use]
+    pub fn write<'a>(&self, source: &str, name: &'a str) -> Cow<'a, str> {
+        let written = self.escape.escape(name);
+        if !written.contains('$') || self.shape == Shape::Name {
+            return written;
+        }
+        let before = source[..self.range.start as usize].bytes().next_back();
+        // `…` の中の `${` は、式の始まりになる。属性の値では、引用符が文字参照（`&#96;`）のこともある。
+        let is_template = match self.escape {
+            Escape::Script => before == Some(b'`'),
+            Escape::ScriptInHtml => matches!(before, Some(b'`' | b';')),
+            _ => false,
+        };
+        if is_template {
+            written.replace('$', "\\$").into()
+        } else {
+            written
+        }
+    }
+
     /// カーソル `offset` が、式の外にあるか。端も含む。
     #[must_use]
     pub fn touches(&self, offset: u32) -> bool {

@@ -9,7 +9,7 @@ use crate::classes::{ClassList, Escape, Shape};
 use crate::index::Index;
 use crate::page::Page;
 use crate::tailwind::Catalog;
-use crate::text::TextRange;
+use crate::text::{TextRange, is_hidden};
 
 /// 一度に返す候補の数の上限。Tailwind の一覧は、2 万を超える。
 pub const MAX_ITEMS: usize = 200;
@@ -150,9 +150,7 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
     let shared = shared.map(|declared| (declared.class, Origin::File(declared.path)));
     for (class, origin) in own.chain(shared) {
         // Tailwind の生成した CSS には、`hover:p-4` という名前のクラスもある。
-        if let Some(name) = class.name.strip_prefix(&*before)
-            && !name.contains(|character: char| character.is_ascii_whitespace())
-        {
+        if let Some(name) = class.name.strip_prefix(&*before) {
             names.add(ItemKind::Class, name, origin);
         }
     }
@@ -201,7 +199,7 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
     let mut shown: HashMap<&Path, String> = HashMap::new();
     let items = found.into_iter().map(|candidate| Item {
         kind: candidate.kind,
-        text: list.escape.escape(&candidate.name).into_owned(),
+        text: list.write(&page.source, &candidate.name).into_owned(),
         origin: match candidate.origin {
             Origin::Own => "<style>".into(),
             Origin::File(path) => shown
@@ -270,8 +268,38 @@ impl<'a> Names<'a> {
     }
 }
 
+/// テンプレート言語が、属性の値や文字列の中でも、式か文の始まりとみなすもの。
+const TEMPLATE_MARKS: [&str; 5] = ["{{", "{!!", "{%", "<%", "<?"];
+
+/// 1 つの名前として書けて、書いた所でコードにならないか。
+fn is_plain(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if !bytes
+        .iter()
+        .all(|byte| byte.is_ascii_graphic() && !b"{<@".contains(byte))
+    {
+        let is_odd = |character: char| character.is_whitespace() || is_hidden(character);
+        return !name.contains(is_odd)
+            && !TEMPLATE_MARKS.iter().any(|mark| name.contains(mark))
+            && !has_directive(name);
+    }
+    true
+}
+
+/// Blade の `@if(…)` などを含むか。`@max-(…)` は当たらない。
+fn has_directive(name: &str) -> bool {
+    name.split('@').skip(1).any(|rest| {
+        let is_part = |character: char| character.is_alphanumeric() || "_:".contains(character);
+        let after = rest.trim_start_matches(is_part);
+        after.len() < rest.len() && after.starts_with('(')
+    })
+}
+
 /// `list` の中に `name` を書けるか。引用符のない所には、書けない文字がある。
 fn is_writable(list: &ClassList, name: &str) -> bool {
+    if !is_plain(name) {
+        return false;
+    }
     match (list.shape, list.escape) {
         // `{ name: … }` の `name`。
         (Shape::Name, Escape::Script | Escape::ScriptInHtml) => {
@@ -279,7 +307,9 @@ fn is_writable(list: &ClassList, name: &str) -> bool {
             name.chars().all(is_part) && !name.starts_with(|first: char| first.is_numeric())
         }
         // Svelte の `class:name`。
-        (Shape::Name, Escape::None) => !name.contains(['=', '/', '>', '"', '\'']),
+        (Shape::Name, Escape::None) => !name.contains(['=', '/', '>', '"', '\'', '{']),
+        // Svelte の属性の値では、`{` だけで式が始まる。
+        (_, Escape::None | Escape::Html | Escape::HtmlUnquoted) => !name.contains('{'),
         _ => true,
     }
 }

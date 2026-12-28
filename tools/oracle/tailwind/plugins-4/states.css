@@ -1,0 +1,4 @@
+@import "tailwindcss";
+@plugin "tailwindcss-react-aria-components" { prefix: rac; }
+@plugin "@headlessui/tailwindcss";
+@variant dark (&:where(.dark, .dark *));

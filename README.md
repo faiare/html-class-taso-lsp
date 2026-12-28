@@ -66,6 +66,19 @@ entry, one at a time, without your environment variables. The process is stopped
 when it uses more than 1 GB of memory (on macOS and Linux). If it crashes or is stopped, the server
 keeps running, and the entry is tried again when a file it depends on changes.
 
+Before that process runs any code of the project, the operating system takes away what the code should
+not be able to do, in case it escapes from the JavaScript engine:
+
+- On macOS, the process cannot write files, use the network or start programs.
+- On Linux, this uses [Landlock](https://docs.kernel.org/userspace-api/landlock.html), and depends on
+  the kernel: writing files and starting programs are blocked since 5.13, truncating files since 6.2,
+  and TCP since 6.7. Other kinds of network access, such as UDP, are not blocked by most kernels, and
+  neither is changing the permissions of your files.
+
+Where this is not available, the server says so once in the log and extracts the list without it. This
+happens with older kernels, in containers that do not allow Landlock, on Windows (without the message),
+and on macOS when the server itself already runs in a sandbox.
+
 ## Installation
 
 Download an archive from the [releases](https://github.com/faiare/html-class-taso-lsp/releases).

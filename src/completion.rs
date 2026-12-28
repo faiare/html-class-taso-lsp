@@ -15,6 +15,8 @@ use crate::text::{TextRange, is_hidden};
 pub const MAX_ITEMS: usize = 200;
 /// そのうち、バリアントに空けておく数。クラスが多くても、`hover:` などを出せるようにする。
 const MAX_VARIANTS: usize = 50;
+/// 合うものがこれだけ溜まるたびに、先の [`MAX_ITEMS`] 個に絞る。
+const MAX_FOUND: usize = 4 * MAX_ITEMS;
 /// 候補にする名前の長さの上限。これより長いものは、人の書いた名前ではない。
 const MAX_NAME: usize = 1000;
 
@@ -144,6 +146,7 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
         typed: &typed,
         seen: used,
         found: Vec::new(),
+        is_cut: false,
     };
     let own = page.own_classes().iter().map(|class| (class, Origin::Own));
     let shared = index.classes(path);
@@ -152,6 +155,7 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
         // Tailwind の生成した CSS には、`hover:p-4` という名前のクラスもある。
         if let Some(name) = class.name.strip_prefix(&*before) {
             names.add(ItemKind::Class, name, origin);
+            names.trim();
         }
     }
     let mut stacked = Names {
@@ -159,6 +163,7 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
         typed: &typed,
         seen: HashSet::new(),
         found: Vec::new(),
+        is_cut: false,
     };
     for catalog in &catalogs {
         let origin = Origin::Tailwind(catalog);
@@ -174,6 +179,7 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
         }
         for name in &catalog.classes {
             names.add(ItemKind::Utility, name, origin);
+            names.trim();
         }
         for name in modified(catalog, &typed) {
             names.add_owned(ItemKind::Utility, name, origin);
@@ -195,7 +201,7 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
     let left = MAX_ITEMS - found.len();
     found.append(&mut first(names.found, left));
     found.sort_by(Candidate::order);
-    let is_cut = found.len() < count;
+    let is_cut = names.is_cut || found.len() < count;
     let mut shown: HashMap<&Path, String> = HashMap::new();
     let items = found.into_iter().map(|candidate| Item {
         kind: candidate.kind,
@@ -226,12 +232,37 @@ struct Names<'a> {
     list: &'a ClassList,
     typed: &'a str,
     seen: HashSet<Cow<'a, str>>,
+    /// 絞った後は、`found[MAX_ITEMS - 1]` が、残したもののうちのいちばん後ろ。
     found: Vec<Candidate<'a>>,
+    /// [`Self::trim`] で絞ったか。
+    is_cut: bool,
 }
 
 impl<'a> Names<'a> {
+    /// 溜まりすぎたら、先の [`MAX_ITEMS`] 個だけを残す。
+    ///
+    /// 何万もの候補をすべて溜めると、補完のたびに大きな領域を取り、macOS の malloc がそれを抱え込む。
+    fn trim(&mut self) {
+        if self.found.len() >= MAX_FOUND {
+            self.found
+                .select_nth_unstable_by(MAX_ITEMS - 1, Candidate::order);
+            self.found.truncate(MAX_ITEMS);
+            self.is_cut = true;
+        }
+    }
+
+    /// 絞って残したものの、どれよりも後ろか。捨てた名前がまた現れても、必ずここに当たる。
+    fn is_beyond(&self, fit: Fit, kind: ItemKind, name: &str) -> bool {
+        self.is_cut && {
+            let last = &self.found[MAX_ITEMS - 1];
+            let order = (fit, kind).cmp(&(last.fit, last.kind));
+            order.then_with(|| natural(name, &last.name)).is_gt()
+        }
+    }
+
     fn add(&mut self, kind: ItemKind, name: &'a str, origin: Origin<'a>) {
         if let Some(fit) = self.fit(name)
+            && !self.is_beyond(fit, kind, name)
             && self.seen.insert(Cow::Borrowed(name))
         {
             let name = Cow::Borrowed(name);
@@ -405,6 +436,38 @@ mod tests {
             }
         }
         assert_ne!(natural("p-2", "p-02"), Ordering::Equal);
+    }
+
+    #[test]
+    fn names_that_become_code_are_not_plain() {
+        for name in [
+            "p-4",
+            "[&>p]:a",
+            "@max-(--x)",
+            "@container",
+            "あ",
+            "a{b",
+            "a<b",
+            "w-$x",
+        ] {
+            assert!(is_plain(name), "{name}");
+        }
+        for name in [
+            "a b",
+            "a\nb",
+            "a\u{a0}b",
+            "a\u{1b}[31m",
+            "a\u{202e}b",
+            "a{{b}}",
+            "a{!!b!!}",
+            "a{%b%}",
+            "<?=b?>",
+            "<%b%>",
+            "@php(b)",
+            "a@if(b)",
+        ] {
+            assert!(!is_plain(name), "{name}");
+        }
     }
 
     #[test]

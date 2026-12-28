@@ -42,12 +42,6 @@ impl TextRange {
         self.start <= other.start && other.end <= self.end
     }
 
-    /// 両方を含む、いちばん狭い範囲。
-    #[must_use]
-    pub fn cover(self, other: Self) -> Self {
-        Self::new(self.start.min(other.start), self.end.max(other.end))
-    }
-
     /// `text` の中の文字列。外にはみ出すか、文字の途中なら空。
     #[must_use]
     pub fn of(self, text: &str) -> &str {

@@ -14,6 +14,16 @@ delete globalThis.__host;
 /** 返す CSS の長さの上限。見せるのは、初めの方だけ。 */
 const MAX_CSS = 10_000;
 
+/** v3 の、規則を作った後の仕上げ。この順に通す。 */
+const FINISHING = [
+  // 3.0 では、次のものの中にある。
+  'partitionApplyAtRules',
+  'expandApplyAtRules',
+  'evaluateTailwindFunctions',
+  'collapseAdjacentRules',
+  'collapseDuplicateDeclarations',
+];
+
 /** v3 の設定から。 */
 async function fromConfig(home) {
   const { createContext } = load(join(home, 'lib/lib/setupContextUtils.js'));
@@ -32,7 +42,28 @@ async function fromConfig(home) {
       const rules = [...generateRules(new Set([name]), context)];
       // 3.2 より前は、並べる順を整数で持つ。
       const sorted = context.offsets?.sort(rules) ?? rules.sort(([one], [other]) => (one < other ? -1 : Number(one > other)));
-      return sorted.map(([, rule]) => rule.toString()).join('\n');
+      const { root } = load(mustFind('postcss', home, REQUIRE));
+      // 同じ規則そのものが、2 度入っていることがある。
+      const own = [...new Set(sorted.map(([, rule]) => rule))];
+      // Tailwind は元の規則を使い回す。仕上げは書き換えるので、複製する。
+      const copy = () => root({ nodes: own.map(rule => rule.clone()) });
+      let made = copy();
+      try {
+        for (const step of FINISHING) {
+          const path = join(home, `lib/lib/${step}.js`);
+          if (step === FINISHING[0] && host.stat(path) !== 1) continue;
+          const finish = load(path);
+          (finish.default ?? finish)(context)(made);
+        }
+      } catch {
+        // `@apply` の相手がないときなど。途中まで書き換えたものは使わない。
+        made = copy();
+      }
+      // `@tailwind base` に値を足すための、内部の印。
+      made.walkAtRules('defaults', mark => {
+        mark.remove();
+      });
+      return made.nodes.map(rule => rule.toString()).join('\n');
     },
   };
 }
@@ -72,7 +103,8 @@ async function fromStylesheet(home) {
   });
   return {
     list: () => ({ list: system.getClassList(), prefix: system.theme.prefix ?? null, variants: system.getVariants() }),
-    explain: name => system.candidatesToCss([name])[0],
+    // ビルドでは、いちばん外の `@property` は、規則とは別の所に出る。
+    explain: name => system.candidatesToCss([name])[0]?.replace(/^@property [^{]*\{\n(?: .*\n)*\}\n?/gm, ''),
   };
 }
 

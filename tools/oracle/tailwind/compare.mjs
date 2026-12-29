@@ -49,10 +49,25 @@ function namesFrom({ classes, variants, prefix }) {
     `${name}:${simple}`,
     ...values.slice(0, 3).map(value => `${name}${hasDash ? '-' : ''}${value}:${simple}`),
   ]);
-  const others = ['p-[3px]', '-mt-4', '!p-4', 'p-4!', 'bg-red-500/50', 'md:hover:p-4', '[color:red]', 'none-such', 'a"b\\c', '😀'];
+  // v3 の仕上げで変わるもの。一覧から選んだものに入らないことがある。
+  const finished = classes.filter(name => /^(?:x-)?(?:shadow|ring|blur|backdrop-blur|rotate|snap-x|divide-x|tabular-nums|space-x|touch-pan-x|border-spacing|card|btn)(?:-(?:2|45|lg|sm))?$/.test(name));
+  const others = [...finished, 'w-[theme(spacing.4)]', 'bg-[color:theme(colors.red.500)]', 'w-[theme(none.such)]', 'p-[3px]', '-mt-4', '!p-4', 'p-4!', 'bg-red-500/50', 'md:hover:p-4', '[color:red]', 'none-such', 'a"b\\c', '😀'];
   const names = [...some, ...varied.filter(isWritable), ...others];
   // 同じものを 2 度尋ねても、同じ答えになる。
   return [...names, ...names.slice(0, 50)].map(name => (prefix ? `${prefix}:${name}` : name));
+}
+
+/** サーバーは、長いものをここで切る。 */
+const MAX_CSS = 10_000;
+
+/** ビルドは、字下げと、終わりの `;` を付け直す。 */
+const plain = css => css?.replace(/\s+/g, ' ').replace(/ ?([{};]) ?/g, '$1').replaceAll(';}', '}').trim() ?? null;
+
+/** 同じ CSS か。 */
+function isSame(ours, theirs) {
+  const [one, other] = [plain(ours), plain(theirs)];
+  // 切ったものは、残った所だけを比べる。切った所の書き方は揃わないので、終わりの方は見ない。
+  return ours?.length === MAX_CSS ? other?.startsWith(one.slice(0, -5)) : one === other;
 }
 
 async function checkStyles(entry, names) {
@@ -65,9 +80,14 @@ async function checkStyles(entry, names) {
       run(process.execPath, [join(here, 'reference.cjs'), entry, list], options),
     ]);
     const [ours, theirs] = [JSON.parse(found.stdout), JSON.parse(reference.stdout)];
-    const at = names.findIndex((_, at) => ours[at] !== theirs[at]);
-    if (at >= 0) return `CSS of ${names[at]}: ${JSON.stringify(theirs[at])} / ${JSON.stringify(ours[at])}`;
-    compared += ours.filter(Boolean).length;
+    const at = names.findIndex((_, at) => !theirs[at]?.skipped && !isSame(ours[at], theirs[at]));
+    if (at >= 0) {
+      const [one, other] = [plain(theirs[at]) ?? 'null', plain(ours[at]) ?? 'null'];
+      const start = [...one].findIndex((character, at) => character !== other[at]);
+      const shown = css => JSON.stringify(css.slice(Math.max(0, start - 40), start + 200));
+      return `CSS of ${names[at]}: ${shown(one)} / ${shown(other)}`;
+    }
+    compared += ours.filter((css, at) => css && !theirs[at].skipped).length;
     return ours.length === names.length ? undefined : 'a different number of answers';
   } finally {
     rmSync(directory, { recursive: true });

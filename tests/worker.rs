@@ -567,6 +567,68 @@ fn cancelled_questions_are_not_asked() {
     assert_eq!(explained(&explainer, "a", &sources), Some("two 3".into()));
 }
 
+/// v3 の規則は、Tailwind の仕上げを通し、内部の印を除く。仕上げが投げたら、仕上げの前のものを見せる。
+#[test]
+fn version_three_rules_are_finished() {
+    let entry = explaining(
+        "explain-finished",
+        "return [[0, `.${name} { @defaults transform {} a: raw }`]];",
+    );
+    let steps = entry.with_file_name("node_modules/tailwindcss/lib/lib");
+    let step = |name: &str, body: &str| {
+        let source = format!("exports.default = context => root => {{ {body} }};");
+        fs::write(steps.join(name).with_extension("js"), source).unwrap();
+    };
+    step(
+        "expandApplyAtRules",
+        "for (const node of root.nodes) node.text = node.text.replace('raw', 'applied');",
+    );
+    step(
+        "evaluateTailwindFunctions",
+        "if (root.nodes[0].text.includes('.bad')) throw new Error('on purpose');",
+    );
+    step("collapseAdjacentRules", "");
+    step("collapseDuplicateDeclarations", "");
+    let mut session = session(&entry);
+    for _ in 0..2 {
+        assert_eq!(ask(&mut session, "good"), css(".good {  a: applied }"));
+        assert_eq!(ask(&mut session, "bad"), css(".bad {  a: raw }"));
+    }
+}
+
+/// 同じ規則そのものが 2 度あれば、1 つだけ見せる。
+#[test]
+fn a_rule_given_twice_is_shown_once() {
+    let entry = explaining("explain-twice", "return name;");
+    let rules = "const rule = { text: '.a {}', clone() { return { ...this }; }, toString() { return this.text; } };
+        exports.generateRules = () => [[0, rule], [0, rule]];";
+    let place = entry.with_file_name("node_modules/tailwindcss/lib/lib/generateRules.js");
+    fs::write(place, rules).unwrap();
+    assert_eq!(ask(&mut session(&entry), "a"), css(".a {}"));
+}
+
+/// いちばん外の `@property` だけを除く。
+#[test]
+fn registered_properties_are_not_shown() {
+    let entry = configured("explain-property", "");
+    let root = entry.parent().unwrap();
+    let home = root.join("node_modules/tailwindcss");
+    fs::remove_dir_all(home.join("lib")).unwrap();
+    fs::create_dir(home.join("dist")).unwrap();
+    let package = r#"{ "name": "tailwindcss", "version": "4.3.5", "main": "dist/lib.js" }"#;
+    fs::write(home.join("package.json"), package).unwrap();
+    let library = "const property = name => `@property --${name} {\\n  syntax: \"*\";\\n  initial-value: \"}\";\\n}\\n`;
+        exports.__unstable__loadDesignSystem = async () => ({
+            theme: {}, getClassList: () => [], getVariants: () => [],
+            candidatesToCss: () => [`${property('a')}.p {\\n  @property --b {\\n    c: d;\\n  }\\n}\\n${property('c')}${property('d')}.q {\\n  e: f;\\n}\\n`],
+        });";
+    fs::write(home.join("dist/lib.js"), library).unwrap();
+    let sheet = root.join("app.css");
+    fs::write(&sheet, "@import 'tailwindcss';").unwrap();
+    let shown = ".p {\n  @property --b {\n    c: d;\n  }\n}\n.q {\n  e: f;\n}\n";
+    assert_eq!(ask(&mut session(&sheet), "p"), css(shown));
+}
+
 /// 待っている間に取り消すと、5 秒を待たずに、次の問いに答える。
 #[test]
 fn a_cancelled_question_frees_the_child() {

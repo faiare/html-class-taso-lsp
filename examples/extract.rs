@@ -13,6 +13,7 @@ use std::error::Error;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 
 use html_class_taso_lsp::log;
 use html_class_taso_lsp::tailwind::{Catalog, Worker, extract};
@@ -64,7 +65,9 @@ fn explain(worker: &Worker, names: &Path, entries: &[String]) -> Result<(), Box<
     for entry in entries {
         let failed = |failure| format!("{entry}: {failure}");
         let mut session = worker.session(Path::new(entry)).map_err(failed)?;
-        let found = names.lines().map(|name| session.explain(name));
+        let found = names
+            .lines()
+            .map(|name| session.explain(name, &AtomicBool::new(false)));
         let found: Vec<_> = found.collect::<Result<_, _>>().map_err(failed)?;
         println!("{}", json!(found));
     }

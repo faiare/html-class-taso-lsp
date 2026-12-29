@@ -513,7 +513,11 @@ fn entries_get_a_new_version_when_their_files_change() {
     let mut seen = HashSet::from([version(&index, &one), version(&index, &two)]);
     index.started(&one);
     index.extracted(&one, Some(Arc::default()), vec![one.clone(), theme.clone()]);
-    // 抽出が終わるだけでは、変わらない。
+    // 変更が届いてから抽出するまでに、中身がさらに変わったかもしれない。
+    assert!(seen.insert(version(&index, &one)));
+    index.started(&one);
+    index.extracted(&one, None, vec![one.clone(), theme.clone()]);
+    // 失敗したのなら、変わらない。
     assert!(seen.contains(&version(&index, &one)));
 
     let other = version(&index, &two);

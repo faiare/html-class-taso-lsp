@@ -11,9 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use html_class_taso_lsp::tailwind::{
-    Catalog, Explained, Explainer, Failure, Question, Session, Worker, extract,
+    Catalog, Explained, Explainer, Failure, IDLE, Question, Session, Worker, extract,
 };
-use support::{CRASH, answered, asked, configured, counting, explained, source};
+use support::{CRASH, LONG, answered, asked, configured, counting, explained, source};
 
 #[allow(dead_code, reason = "一部だけを使う")]
 mod support;
@@ -154,6 +154,10 @@ fn session(entry: &Path) -> Session {
     Worker::new(SERVER).session(entry).unwrap()
 }
 
+fn ask(session: &mut Session, name: &str) -> Result<Option<String>, Failure> {
+    session.explain(name, &AtomicBool::new(false))
+}
+
 fn refused(entry: &Path) -> String {
     match Worker::new(SERVER).session(entry) {
         Err(Failure::Broken(cause)) => cause,
@@ -175,13 +179,13 @@ fn a_session_answers_one_class_at_a_time() {
     );
     let mut session = session(&entry);
     for _ in 0..2 {
-        assert_eq!(session.explain("btn"), css(".btn {\n  a: b;\n}"));
+        assert_eq!(ask(&mut session, "btn"), css(".btn {\n  a: b;\n}"));
         // Tailwind のクラスでないもの。
-        assert_eq!(session.explain("unknown"), Ok(None));
-        assert_eq!(session.explain("empty"), Ok(None));
-        assert_eq!(session.explain(""), Ok(None));
+        assert_eq!(ask(&mut session, "unknown"), Ok(None));
+        assert_eq!(ask(&mut session, "empty"), Ok(None));
+        assert_eq!(ask(&mut session, ""), Ok(None));
         // v3 の規則は、順に並べる。
-        assert_eq!(session.explain("two"), css(".first {}\n.second {}"));
+        assert_eq!(ask(&mut session, "two"), css(".first {}\n.second {}"));
     }
 }
 
@@ -193,7 +197,7 @@ fn version_three_rules_are_sorted_by_the_context() {
         "module.exports = { classes: [], explain: () => [[1, 'a'], [3, 'c'], [2, 'b']],
             offsets: { sort: rules => rules.sort(([one], [other]) => other - one) } };",
     );
-    assert_eq!(session(&entry).explain("x"), css("c\nb\na"));
+    assert_eq!(ask(&mut session(&entry), "x"), css("c\nb\na"));
 }
 
 #[test]
@@ -202,7 +206,7 @@ fn a_typescript_configuration_can_be_asked() {
         "explain-typed",
         "//ts\nconst unit: string = 'px';\nexport default { classes: [], explain: (name: string): string => name + unit };",
     );
-    assert_eq!(session(&entry).explain("4"), css("4px"));
+    assert_eq!(ask(&mut session(&entry), "4"), css("4px"));
 }
 
 #[test]
@@ -222,8 +226,8 @@ fn version_four_is_asked_for_candidates() {
     let sheet = root.join("app.css");
     fs::write(&sheet, "@import 'tailwindcss';").unwrap();
     let mut four = session(&sheet);
-    assert_eq!(four.explain("p-[3px]"), css(".p {\n  padding: 3px;\n}\n"));
-    assert_eq!(four.explain("nothing"), Ok(None));
+    assert_eq!(ask(&mut four, "p-[3px]"), css(".p {\n  padding: 3px;\n}\n"));
+    assert_eq!(ask(&mut four, "nothing"), Ok(None));
     // 設定ファイルは、v4 では使われない。
     assert!(!refused(&entry).is_empty());
 }
@@ -239,8 +243,8 @@ fn a_throwing_plugin_does_not_end_the_session() {
     );
     let mut session = session(&entry);
     for name in ["throw", "deep", "text"] {
-        assert_eq!(session.explain(name), Ok(None), "{name}");
-        assert_eq!(session.explain("after"), css("after"), "{name}");
+        assert_eq!(ask(&mut session, name), Ok(None), "{name}");
+        assert_eq!(ask(&mut session, "after"), css("after"), "{name}");
     }
 }
 
@@ -263,7 +267,11 @@ fn names_reach_the_configuration_as_written() {
         "[&>*]:p-4",
         &long,
     ] {
-        assert_eq!(session.explain(name), css(&format!("<{name}>")), "{name:?}");
+        assert_eq!(
+            ask(&mut session, name),
+            css(&format!("<{name}>")),
+            "{name:?}"
+        );
     }
 }
 
@@ -278,7 +286,7 @@ fn long_css_is_cut() {
          return name;",
     );
     let mut session = session(&entry);
-    let mut shown = |name: &str| session.explain(name).unwrap().unwrap();
+    let mut shown = |name: &str| ask(&mut session, name).unwrap().unwrap();
     assert_eq!(shown("ascii"), "a".repeat(10_000));
     let emoji = shown("emoji");
     assert!(emoji.starts_with("a😀😀"), "{}", emoji.len());
@@ -314,17 +322,20 @@ fn a_session_is_not_opened_for_a_broken_project() {
     assert!(cause.contains("cannot start"), "{cause}");
 }
 
-/// 用意は 10 秒、1 つの答えは 5 秒で打ち切る。
+/// 用意は決めた時間で、1 つの答えは 5 秒で打ち切る。
 #[test]
 fn endless_sessions_are_stopped() {
     thread::scope(|scope| {
         scope.spawn(|| {
             let entry = configured("explain-endless", "for (;;) {}");
             let start = Instant::now();
-            let cause = refused(&entry);
-            assert!(cause.contains("within 10 seconds"), "{cause}");
-            assert!(start.elapsed() >= Duration::from_secs(10));
-            assert!(start.elapsed() < Duration::from_secs(30));
+            let worker = Worker::new(SERVER).within(Duration::from_secs(2));
+            let Err(Failure::Broken(cause)) = worker.session(&entry) else {
+                panic!("用意できた");
+            };
+            assert!(cause.contains("within 2 seconds"), "{cause}");
+            assert!(start.elapsed() >= Duration::from_secs(2));
+            assert!(start.elapsed() < Duration::from_secs(20));
         });
         scope.spawn(|| {
             let entry = explaining(
@@ -332,16 +343,16 @@ fn endless_sessions_are_stopped() {
                 "if (name === 'hang') for (;;) {} return name;",
             );
             let mut session = session(&entry);
-            assert_eq!(session.explain("a"), css("a"));
+            assert_eq!(ask(&mut session, "a"), css("a"));
             let start = Instant::now();
-            let Err(Failure::Broken(cause)) = session.explain("hang") else {
+            let Err(Failure::Broken(cause)) = ask(&mut session, "hang") else {
                 panic!("答えた");
             };
             assert!(cause.contains("within 5 seconds"), "{cause}");
             assert!(start.elapsed() >= Duration::from_secs(5));
             assert!(start.elapsed() < Duration::from_secs(20));
             // もう尋ねられない。古い答えを、次の答えにしない。
-            assert!(session.explain("a").is_err());
+            assert!(ask(&mut session, "a").is_err());
         });
     });
 }
@@ -404,7 +415,7 @@ fn another_version_cannot_ask() {
 }
 
 fn explainer() -> Explainer {
-    Explainer::new(Worker::new(SERVER)).unwrap()
+    Explainer::new(Worker::new(SERVER), LONG).unwrap()
 }
 
 #[test]
@@ -430,7 +441,7 @@ fn one_child_answers_while_it_is_asked() {
 fn an_idle_child_is_replaced_on_the_next_question() {
     let entry = counting("idle");
     let sources = [source(&entry, 1, "title")];
-    let explainer = explainer();
+    let explainer = Explainer::new(Worker::new(SERVER), IDLE).unwrap();
     assert_eq!(explained(&explainer, "a", &sources), Some("one 1".into()));
     fs::write(entry.with_file_name("tag"), "two").unwrap();
     thread::sleep(Duration::from_secs(3));
@@ -496,9 +507,6 @@ fn a_failed_preparation_is_not_repeated_for_the_same_version() {
     assert_eq!(ask(1), None);
     fs::remove_file(&fail).unwrap();
     assert_eq!(ask(1), None);
-    // 子を持たなくなった後も。
-    thread::sleep(Duration::from_millis(1500));
-    assert_eq!(ask(1), None);
     assert_eq!(ask(2), Some("ready".into()));
 }
 
@@ -521,7 +529,8 @@ fn a_child_that_did_not_answer_is_replaced() {
 #[test]
 fn asking_does_not_wait() {
     let entry = configured("no-wait", "for (;;) {}");
-    let explainer = explainer();
+    let worker = Worker::new(SERVER).within(Duration::from_secs(6));
+    let explainer = Explainer::new(worker, LONG).unwrap();
     let start = Instant::now();
     let sources = [source(&entry, 1, "title")];
     let answers = asked(&explainer, "a", &sources, &Arc::default());
@@ -556,4 +565,104 @@ fn cancelled_questions_are_not_asked() {
     go.send(()).unwrap();
     assert_eq!(answered(&answers), None);
     assert_eq!(explained(&explainer, "a", &sources), Some("two 3".into()));
+}
+
+/// 待っている間に取り消すと、5 秒を待たずに、次の問いに答える。
+#[test]
+fn a_cancelled_question_frees_the_child() {
+    let entry = explaining(
+        "explain-cancelled",
+        "if (name === 'hang') for (;;) {} return name;",
+    );
+    let mut session = session(&entry);
+    let cancelled = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(300));
+            cancelled.store(true, Ordering::Relaxed);
+        });
+        let Err(Failure::Broken(cause)) = session.explain("hang", &cancelled) else {
+            panic!("答えた");
+        };
+        assert_eq!(cause, "cancelled");
+    });
+
+    let explainer = explainer();
+    let sources = [source(&entry, 1, "title")];
+    assert!(explained(&explainer, "a", &sources).is_some());
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let answers = asked(&explainer, "hang", &sources, &cancelled);
+    thread::sleep(Duration::from_millis(100));
+    cancelled.store(true, Ordering::Relaxed);
+    assert_eq!(answered(&answers), None);
+    assert_eq!(explained(&explainer, "a", &sources), Some("a".into()));
+}
+
+/// 処理系を抜けた設定の代わりに、好きなものを書く子。
+#[cfg(unix)]
+fn faked(name: &str, script: &str) -> (Worker, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let place = support::written("faked", name, &[("child", script)]).join("child");
+    fs::set_permissions(&place, fs::Permissions::from_mode(0o755)).unwrap();
+    (Worker::new(&place), place)
+}
+
+/// 尋ねる前に書かれたものを、次の名前の答えにしない。
+#[cfg(unix)]
+#[test]
+fn unasked_answers_are_refused() {
+    let (worker, place) = faked(
+        "extra",
+        "#!/bin/sh\necho '{\"Ok\":null}'; echo '{\"Ok\":\"extra\"}'; touch \"$0.done\"; exec cat\n",
+    );
+    let mut session = worker.session(&place).unwrap();
+    wait_for(&place.with_extension("done"));
+    // 書かれたものは、読むスレッドを通って届く。
+    thread::sleep(Duration::from_millis(300));
+    let Err(Failure::Broken(cause)) = ask(&mut session, "a") else {
+        panic!("答えた");
+    };
+    assert!(cause.contains("without being asked"), "{cause}");
+}
+
+/// 書き続ける子の出力を溜めない。受け取らない間は、子の書き込みが止まる。
+#[cfg(unix)]
+#[test]
+fn output_is_not_collected() {
+    // パイプには、64 KB までしか入らない。
+    let line = format!("{{\"Ok\":\"{}\"}}", "a".repeat(100_000));
+    let script = format!(
+        "#!/bin/sh\necho '{{\"Ok\":null}}'\nfor _ in 1 2 3 4 5 6 7 8 9; do echo '{line}'; done\ntouch \"$0.done\"; exec cat\n"
+    );
+    let (worker, place) = faked("endless", &script);
+    let _session = worker.session(&place).unwrap();
+    thread::sleep(Duration::from_secs(1));
+    assert!(!place.with_extension("done").exists());
+}
+
+/// 子が標準入力を読まなくても、尋ねる側は止まらない。
+#[cfg(unix)]
+#[test]
+fn a_child_that_does_not_read_is_noticed() {
+    let script = "#!/bin/sh\nwhile :; do echo '{\"Ok\":null}'; sleep 0.05; done\n";
+    let (worker, place) = faked("deaf", script);
+    let (sender, results) = channel();
+    thread::spawn(move || {
+        let mut session = worker.session(&place).unwrap();
+        // JSON では 6 倍になり、パイプがすぐに埋まる。
+        let name = "\u{1}".repeat(1000);
+        let failed = (0..1000).find_map(|_| ask(&mut session, &name).err());
+        sender.send(failed).ok();
+    });
+    let failed = results.recv_timeout(Duration::from_secs(60)).unwrap();
+    assert!(failed.is_some());
+}
+
+#[cfg(unix)]
+fn wait_for(place: &Path) {
+    let limit = Instant::now() + Duration::from_secs(20);
+    while !place.exists() {
+        assert!(Instant::now() < limit, "{}", place.display());
+        thread::sleep(Duration::from_millis(10));
+    }
 }

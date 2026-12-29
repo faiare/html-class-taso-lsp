@@ -862,3 +862,28 @@ fn hovers_waiting_across_an_edit_are_answered_once() {
     // 終わる前に閉じても、サーバーは残った子を待ち続けない。
     client.finish();
 }
+
+/// 依存パッケージの入れ直しの途中で用意に失敗しても、抽出が成功すれば、また答える。
+#[test]
+fn hovers_recover_with_the_extraction() {
+    let entry = "@import \"tailwindcss\";\n@theme { --x-one: 1 }";
+    let (root, page, _) = with_tailwind("hover-recovers", entry);
+    let source = "<p class='one'>";
+    write_file(&page, source);
+    let mut client = hovering(&root, &page, source, "plaintext");
+    let place = after(source, "class='o");
+    assert!(client.hover(&page, place).contains("x: 1;"));
+    let (home, away) = (root.join("node_modules"), root.join("away"));
+    let lock = root.join("package-lock.json");
+    // 変更が途切れるのを待つ間に、尋ねて失敗させ、元に戻す。
+    std::fs::rename(&home, &away).unwrap();
+    client.file_changed(&lock, 2);
+    assert_eq!(client.hover(&page, place), "");
+    std::fs::rename(&away, &home).unwrap();
+    let limit = Instant::now() + Duration::from_secs(30);
+    while !client.hover(&page, place).contains("x: 1;") {
+        assert!(Instant::now() < limit);
+        thread::sleep(Duration::from_millis(20));
+    }
+    client.finish();
+}

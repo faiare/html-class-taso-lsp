@@ -28,7 +28,7 @@ const ARGUMENT: &str = "--extract";
 /// 動いている間に実行ファイルが置き換わると、別の版が起動する。
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// 1 度の抽出にかけてよい時間。実測は、遅いものでも 1 秒ほど。
+/// 1 度の抽出か、クラスの CSS を答える用意にかけてよい時間。実測は、遅いものでも 1 秒ほど。
 const TIME: Duration = Duration::from_secs(20);
 /// 子の標準エラーの長さ。子は、記録をこれより短くする。
 const MAX_ERRORS: usize = 64 << 10;
@@ -47,7 +47,7 @@ const PASSED: &[&str] = if cfg!(windows) {
 #[derive(Clone, Debug)]
 pub struct Worker {
     program: PathBuf,
-    time: Duration,
+    pub(super) time: Duration,
     /// 囲いの足りないことを、もう記録したか。入口ごとに繰り返さない。
     has_noted: Arc<AtomicBool>,
 }

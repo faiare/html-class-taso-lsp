@@ -118,11 +118,16 @@ pub fn configured(name: &str, config: &str) -> PathBuf {
         for (const name of names) {
             const css = config.explain?.(name);
             const rules = Array.isArray(css) ? css : css === undefined ? [] : [[0, css]];
-            for (const [order, text] of rules) found.push([order, { toString: () => text }]);
+            for (const [order, text] of rules) found.push([order, { text, clone() { return { ...this }; }, toString() { return this.text; } }]);
         }
         return new Set(found);
     };";
     fs::write(home.join("lib/lib/generateRules.js"), rules).unwrap();
+    // 印を除くことだけができる。
+    let postcss = "exports.root = ({ nodes }) => ({ nodes, walkAtRules(name) {
+        for (const node of nodes) node.text = `${node.text}`.replace(new RegExp(`@${name} [^{]*{}`, 'g'), '');
+    } });";
+    write(&root.join("node_modules/postcss/index.js"), postcss);
     let context = "exports.createContext = config => ({ config, offsets: config.offsets, getClassList: () => config.classes, getVariants: () => [{ name: 'hover', values: ['a'] }] })";
     fs::write(home.join("lib/lib/setupContextUtils.js"), context).unwrap();
     let is_typed = config.starts_with("//ts");
@@ -134,6 +139,9 @@ pub fn configured(name: &str, config: &str) -> PathBuf {
     fs::write(&entry, config).unwrap();
     entry
 }
+
+/// 尋ねられなくても、試験の間は子を終わらせない時間。遅い機械でも、次の問いが間に合う。
+pub const LONG: Duration = Duration::from_secs(600);
 
 pub fn source(entry: &Path, version: u64, title: &str) -> Source {
     Source {

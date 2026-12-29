@@ -111,12 +111,13 @@ pub fn run(path: &Path) -> Result<(String, Vec<PathBuf>), String> {
     Ok((written, files))
 }
 
-/// 入口 `path` の Tailwind を用意し、`names` に届くクラスの CSS を、1 つずつ `reply` に渡す。
+/// 入口 `path` の Tailwind を用意し、`names` に届くクラスの CSS を、1 つずつ `reply` に渡す。名前は JSON の文字列で、
+/// 読めないものが届いたら終わる。
 ///
 /// `reply` には、用意ができたときに、まず `None` を渡す。Tailwind のクラスでないものも `None`。
 pub fn explain_all(
     path: &Path,
-    names: Receiver<String>,
+    names: Receiver<Vec<u8>>,
     mut reply: impl FnMut(Option<String>) + Send + 'static,
 ) -> Result<(), String> {
     let (failure, _, _) = on_own_stack(path, move |main| {
@@ -126,6 +127,9 @@ pub fn explain_all(
             let explain: Function = main.get("explainClass")?;
             reply(None);
             for name in names {
+                let Ok(name) = serde_json::from_slice::<String>(&name) else {
+                    break;
+                };
                 reply(explain.call((name,))?);
             }
         }

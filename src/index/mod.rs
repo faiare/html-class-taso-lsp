@@ -90,7 +90,9 @@ pub struct Entry {
     pub is_pending: bool,
     /// 抽出しているか。その間に変わったら、`is_pending` も真になる。
     pub is_running: bool,
-    /// 使うファイルが変わるたびに、これまでにない値にする。
+    /// 使うファイルが変わるか、抽出が成功するたびに、これまでにない値にする。
+    ///
+    /// 依存パッケージの入れ直しの途中では、変更が届いてから抽出するまでに、中身がさらに変わる。
     pub version: u64,
 }
 
@@ -325,10 +327,12 @@ impl Index {
         catalog: Option<Arc<Catalog>>,
         files: impl Into<Arc<[PathBuf]>>,
     ) {
+        self.last_version += 1;
         if let Some(entry) = self.entries.get_mut(path) {
             entry.is_running = false;
             entry.files = files.into();
             if catalog.is_some() {
+                entry.version = self.last_version;
                 entry.size = catalog.as_deref().map_or(0, Catalog::size);
                 entry.catalog = catalog;
             }

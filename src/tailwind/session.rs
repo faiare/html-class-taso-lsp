@@ -11,12 +11,14 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::{self, ChildStdin, Stdio};
+use std::process::{self, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, channel, sync_channel,
+};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::worker::{Running, entry, limit_memory, set_up_process, watch};
 use super::{Failure, MAX_NAME, Worker, runtime};
@@ -25,11 +27,12 @@ use crate::log;
 /// 子として起動した印。後ろに、親の版と入口のパスが続く。
 pub(super) const ARGUMENT: &str = "--explain";
 
-/// 尋ねられなくなってから、子を終わらせるまでの時間。
-const IDLE: Duration = Duration::from_secs(1);
-/// 用意と、1 つの答えにかけてよい時間。実測は、用意が 0.3 秒まで、答えが 1 ミリ秒ほど。
-const PREPARATION: Duration = Duration::from_secs(10);
+/// サーバーが、尋ねられなくなってから、子を終わらせるまでの時間。
+pub const IDLE: Duration = Duration::from_secs(1);
+/// 1 つの答えにかけてよい時間。実測は 1 ミリ秒ほど。用意には、抽出と同じだけかけてよい。
 const REPLY: Duration = Duration::from_secs(5);
+/// 答えを待つ間、取り消されたかを見る間隔。
+const GLANCE: Duration = Duration::from_millis(50);
 /// 1 行の長さの上限。CSS は、`js/tailwind.js` がこれよりずっと短く切る。
 const MAX_LINE: u64 = 256 << 10;
 
@@ -38,7 +41,8 @@ type Reply = Result<Option<String>, Failure>;
 
 /// 1 つの入口の Tailwind を動かしている子。手放すと終わる。
 pub struct Session {
-    input: ChildStdin,
+    /// 子に書くスレッドに渡す口。子が読まなくても、こちらは止まらない。
+    names: SyncSender<Vec<u8>>,
     replies: Receiver<Vec<u8>>,
     _child: Running,
 }
@@ -54,51 +58,80 @@ impl Worker {
         let mut child = self.start(ARGUMENT, path, Stdio::null())?;
         let pipes = child.0.stdin.take().zip(child.0.stdout.take());
         let broken = || Failure::Broken("cannot talk to the process".into());
-        let (input, output) = pipes.ok_or_else(broken)?;
-        let (sender, replies) = channel();
-        let reader = thread::Builder::new().name("explanation".into());
-        let reader = reader.spawn(move || {
+        let (mut input, output) = pipes.ok_or_else(broken)?;
+        // 子が書き続けても、溜めない。受け取るまで、読むスレッドが待つ。
+        let (sender, replies) = sync_channel(0);
+        let spawn = |work: Box<dyn FnOnce() + Send>| {
+            let thread = thread::Builder::new().name("explanation".into());
+            thread.spawn(work).map_err(|_| broken())
+        };
+        spawn(Box::new(move || {
             let mut output = BufReader::new(output);
             while let Some(line) = read_line(&mut output) {
                 if sender.send(line).is_err() {
                     return;
                 }
             }
-        });
-        reader.map_err(|_| broken())?;
+        }))?;
+        let (names, lines) = sync_channel::<Vec<u8>>(1);
+        spawn(Box::new(move || {
+            // 子が終わると、書けなくなる。
+            lines
+                .into_iter()
+                .try_for_each(|line| input.write_all(&line))
+                .ok();
+        }))?;
         let session = Session {
-            input,
+            names,
             replies,
             _child: child,
         };
-        session.reply(PREPARATION)?;
+        session.reply(self.time, None)?;
         Ok(session)
     }
 }
 
 impl Session {
-    /// クラス `name` の CSS。Tailwind のクラスでなければ `None`。
+    /// クラス `name` の CSS。Tailwind のクラスでなければ `None`。`cancelled` が立てば、待つのをやめる。
     ///
     /// # Errors
     ///
-    /// 子が終わったか、時間を超えたとき。もう尋ねられない。
-    pub fn explain(&mut self, name: &str) -> Reply {
+    /// 子が終わったか、尋ねていないことに答えたか、時間を超えたか、取り消されたとき。もう尋ねられない。
+    pub fn explain(&mut self, name: &str, cancelled: &AtomicBool) -> Reply {
+        let failed = |cause: &str| Err(Failure::Broken(cause.into()));
+        // 先に書かれたものを、この名前の答えにしない。
+        match self.replies.try_recv() {
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => return failed("the process crashed"),
+            Ok(_) => return failed("the process answered without being asked"),
+        }
         let mut line = serde_json::Value::from(name).to_string();
         line.push('\n');
-        let written = self.input.write_all(line.as_bytes());
-        written.map_err(|error| Failure::Broken(format!("cannot ask the process: {error}")))?;
-        self.reply(REPLY)
+        if self.names.try_send(line.into()).is_err() {
+            return failed("the process does not read");
+        }
+        self.reply(REPLY, Some(cancelled))
     }
 
-    fn reply(&self, limit: Duration) -> Reply {
-        let line = self.replies.recv_timeout(limit).map_err(|error| {
-            Failure::Broken(match error {
-                RecvTimeoutError::Timeout => {
-                    format!("no answer within {} seconds", limit.as_secs())
+    fn reply(&self, limit: Duration, cancelled: Option<&AtomicBool>) -> Reply {
+        let failed = |cause: String| Err(Failure::Broken(cause));
+        let end = Instant::now() + limit;
+        let line = loop {
+            let rest = end.saturating_duration_since(Instant::now());
+            let wait = cancelled.map_or(rest, |_| rest.min(GLANCE));
+            match self.replies.recv_timeout(wait) {
+                Ok(line) => break line,
+                Err(RecvTimeoutError::Disconnected) => return failed("the process crashed".into()),
+                Err(RecvTimeoutError::Timeout) if wait == rest => {
+                    return failed(format!("no answer within {} seconds", limit.as_secs()));
                 }
-                RecvTimeoutError::Disconnected => "the process crashed".into(),
-            })
-        })?;
+                Err(RecvTimeoutError::Timeout) => {
+                    if cancelled.is_some_and(|cancelled| cancelled.load(Ordering::Relaxed)) {
+                        return failed("cancelled".into());
+                    }
+                }
+            }
+        };
         serde_json::from_slice(&line)
             .map_err(|error| Failure::Broken(format!("unreadable answer: {error}")))?
     }
@@ -146,15 +179,18 @@ struct Job {
 pub struct Explainer(Sender<Job>);
 
 impl Explainer {
+    /// `idle` だけ尋ねられなければ、子を終わらせる。
+    ///
     /// # Errors
     ///
     /// スレッドを作れないとき。
-    pub fn new(worker: Worker) -> io::Result<Self> {
+    pub fn new(worker: Worker, idle: Duration) -> io::Result<Self> {
         let (sender, jobs) = channel();
         let thread = thread::Builder::new().name("explainer".into());
         thread.spawn(move || {
             let mut child = Keeper {
                 worker,
+                idle,
                 held: None,
                 broken: HashMap::new(),
             };
@@ -187,6 +223,7 @@ impl Explainer {
 /// 子を持つ側。
 struct Keeper {
     worker: Worker,
+    idle: Duration,
     held: Option<(PathBuf, u64, Session)>,
     /// 用意できなかった入口と、その版。ファイルが変わるまで、繰り返さない。
     broken: HashMap<PathBuf, u64>,
@@ -196,7 +233,7 @@ impl Keeper {
     fn serve(&mut self, jobs: &Receiver<Job>) {
         loop {
             let job = if self.held.is_some() {
-                jobs.recv_timeout(IDLE)
+                jobs.recv_timeout(self.idle)
             } else {
                 jobs.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
@@ -222,9 +259,12 @@ impl Keeper {
                 return None;
             }
             let session = self.session(source)?;
-            let css = session.explain(&question.name).unwrap_or_else(|failure| {
+            let answer = session.explain(&question.name, cancelled);
+            let css = answer.unwrap_or_else(|failure| {
                 self.held = None;
-                note(source, &failure);
+                if !cancelled.load(Ordering::Relaxed) {
+                    note(source, &failure);
+                }
                 None
             })?;
             Some(Explained {
@@ -273,10 +313,7 @@ pub(super) fn serve(arguments: impl Iterator<Item = OsString>) -> Result<(), Fai
     watch("parent", move || {
         let mut input = BufReader::new(io::stdin());
         while let Some(line) = read_line(&mut input) {
-            let Ok(name) = serde_json::from_slice(&line) else {
-                break;
-            };
-            sender.send(name).ok();
+            sender.send(line).ok();
         }
         // 親が終わると、標準入力が閉じる。
         process::exit(1);

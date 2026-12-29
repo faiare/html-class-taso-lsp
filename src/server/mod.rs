@@ -44,7 +44,7 @@ use crate::page::Page;
 use crate::project::{
     Changes, Extracted, Opened, Update, extract, installed, is_indexed, load, reload,
 };
-use crate::tailwind::{Explainer, Failure, Worker};
+use crate::tailwind::{Explainer, Failure, IDLE, Worker};
 use query::{Answer, Asked, Client, Document, Outcome, Query, Snapshot, error};
 
 /// 入れ子の深いファイルでも足りるように、広めに取る。
@@ -279,7 +279,7 @@ impl Server {
             // 0 は、CPU の数だけ。
             background: pool("background", 0)?,
             extractor: pool("extractor", 1)?,
-            explainer: Explainer::new(worker.clone())?,
+            explainer: Explainer::new(worker.clone(), IDLE)?,
             worker,
             snapshot: Snapshot {
                 index: Arc::new(Index::new(folders)),

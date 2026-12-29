@@ -188,6 +188,11 @@ def is_kept(typed, item):
     return all(character in left for character in typed.lower())
 
 
+def origin_of(item):
+    """候補の出どころ。相手が `labelDetails` を読めるかどうかで、入る所が違う。"""
+    return item["labelDetails"]["description"] if "labelDetails" in item else item.get("detail")
+
+
 def is_joined(text, start, end, language):
     """`start` から `end` の名前が、文字列の端にあり、ほかの文字列とつなぐ記号に接しているか。
 
@@ -454,6 +459,7 @@ class Session:
         text = Text(document.text, self.is_utf8)
         edit = item["textEdit"]
         start, end = text.range(edit["range"])
+        replaced = text.text[start:end]
         after = text.text[:start] + edit["newText"] + text.text[end:]
         self.change(document, after, [{"range": edit["range"], "text": edit["newText"]}])
         end = start + len(edit["newText"])
@@ -463,6 +469,9 @@ class Session:
         if item["kind"] != 7 or after[end : end + 1] not in tuple(" \n\"'") or re.search("[{}`<$]", around):
             return
         if is_joined(after, begin, end, document.language):
+            return
+        # 壊れた文書では、文字列の中の `<style>` も読む。その宣言するクラスを `<style` と置き換えると、宣言ごと消える。
+        if origin_of(item) == "<style>" and "<style" in replaced:
             return
         # 前の文字列とつながって、一部しか分からない語の直後。
         if start and after[start - 1] not in " \t\r\n\"'=:!":

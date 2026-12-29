@@ -166,6 +166,16 @@ impl<'a> Lexer<'a> {
         Some((start, start + inner.len(), end + 1))
     }
 
+    /// `at` の `(` の前が `url` で、引用符がなければ、その終わり。
+    pub fn url_end(self, at: usize) -> Option<usize> {
+        let start = at.checked_sub(3)?;
+        let is_longer = start > 0 && self.byte(start - 1).is_some_and(is_name);
+        if is_longer {
+            return None;
+        }
+        self.bare_url(start).map(|(_, _, end)| end)
+    }
+
     /// `at` の `(` に対応する `)` の後ろ。`end` までになければ `end`。
     pub fn parentheses(self, mut at: usize, end: usize) -> usize {
         let mut depth = 0_usize;

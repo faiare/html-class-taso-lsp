@@ -144,8 +144,17 @@ fn open(path: &Path) -> Option<File> {
 
 /// スタイルシートの要約。読み取りが落ちたものは空。
 fn sheet(source: &str, syntax: Syntax) -> Sheet {
-    // 1 つのファイルのために、ほかを巻き込まない。落ちた場所は標準エラーに出る。
-    catch_unwind(AssertUnwindSafe(|| styles::read(source, syntax))).unwrap_or_default()
+    guarded(|| styles::read(source, syntax))
+}
+
+/// 開いている文書の要約。補完などと同じものを使い、読み直さない。
+fn page_sheet(page: &Page) -> Arc<Sheet> {
+    guarded(|| page.sheet())
+}
+
+/// 1 つのファイルのために、ほかを巻き込まない。落ちた場所は標準エラーに出る。
+fn guarded<T: Default>(read: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(read)).unwrap_or_default()
 }
 
 /// `sheet` の読み込むものだけ。
@@ -159,8 +168,8 @@ fn only_imports(sheet: &Sheet) -> Sheet {
 /// ディスクのファイルの要約。読めないものと、索引に入れないものは `None`。
 fn stored(path: &Path) -> Option<Summary> {
     let sheet = match syntax(path) {
-        Some(syntax) => sheet(&read(path)?, syntax),
-        None if tailwind::is_config(path) && path.is_file() => Sheet::default(),
+        Some(syntax) => sheet(&read(path)?, syntax).into(),
+        None if tailwind::is_config(path) && path.is_file() => Arc::default(),
         None => return None,
     };
     let stored = None;
@@ -211,13 +220,11 @@ pub fn reload(index: &Index, changes: &Changes, opened: &Opened) -> Update {
     found.dedup();
 
     let read = found.into_par_iter().filter_map(|path| {
-        let page = opened
-            .get(&path)
-            .and_then(|page| Some((page, syntax(&path)?)));
+        let page = opened.get(&path).filter(|_| syntax(&path).is_some());
         let summary = match page {
             None => stored(&path)?,
-            Some((page, syntax)) => Summary {
-                sheet: sheet(&page.source, syntax),
+            Some(page) => Summary {
+                sheet: page_sheet(page),
                 stored: Some(if is_stored(&path) {
                     let summary = stored(&path);
                     summary.map_or_else(Sheet::default, |summary| only_imports(&summary.sheet))

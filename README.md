@@ -15,6 +15,9 @@ language servers for HTML, TypeScript, Vue and so on, and answers nothing outsid
 - Completion of Tailwind CSS classes and variants, for Tailwind CSS 3.0 and later. It works after
   variants (`md:hover:`), an important mark (`!`), a prefix, and `/` for modifiers such as
   `bg-red-500/50`
+- The same in `@apply`, in stylesheets and `<style>` elements. Tailwind CSS 3 can also apply the
+  classes of the same stylesheet, so these are offered there as well. Less rewrites a few names, such
+  as `inset-0.5`, before Tailwind CSS sees them
 - Hover and go to definition for the classes in stylesheets
 
 Matches at the beginning of a name come first, then matches in the middle. A list holds at most 200

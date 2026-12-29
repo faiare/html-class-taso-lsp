@@ -38,12 +38,12 @@ pub fn blocks(source: &str, host: Host) -> Vec<Block> {
             continue;
         };
         let end = end_tag(source, at, raw);
-        // Vue の `module` の付いたものは、CSS Modules と同じく、`class` に名前を直に書かない。
-        if *raw == "style" && !(host == Host::Vue && tag.is_module) {
+        if *raw == "style" {
             let syntax = tag.lang.or(tag.kind).map_or(Some(Syntax::Css), syntax);
             found.extend(syntax.map(|syntax| Block {
                 range: TextRange::at(at, end - at),
                 syntax,
+                is_module: host == Host::Vue && tag.is_module,
             }));
         }
         at = end;

@@ -65,6 +65,11 @@ impl Catalog {
         Ok(self)
     }
 
+    #[must_use]
+    pub fn is_v3(&self) -> bool {
+        self.version.starts_with("3.")
+    }
+
     /// 使うメモリの、おおよそのバイト数。
     #[must_use]
     pub fn size(&self) -> usize {

@@ -14,7 +14,7 @@
 use std::ops::Range;
 
 use super::lexer::{Lexer, is_name};
-use super::{Class, Import, Sheet};
+use super::{Applied, Class, Import, Sheet};
 use crate::language::Syntax;
 use crate::text::TextRange;
 
@@ -27,24 +27,26 @@ const MAX_CLASSES: usize = 1 << 18;
 /// 親を写すか展開する回数の、ファイル全体での上限。
 const MAX_EXPANSIONS: usize = 1 << 18;
 
-pub fn read(source: &str, syntax: Syntax) -> Sheet {
+pub fn read(source: &str, syntax: Syntax) -> (Sheet, Vec<Applied>) {
     let mut reader = Reader {
         lexer: Lexer { source, syntax },
         at: 0,
         sheet: Sheet::default(),
+        applied: Vec::new(),
         blocks: Vec::new(),
         parents: Vec::new(),
         depth: 0,
         expansions: 0,
     };
     reader.run();
-    reader.sheet
+    (reader.sheet, reader.applied)
 }
 
 struct Reader<'a> {
     lexer: Lexer<'a>,
     at: usize,
     sheet: Sheet,
+    applied: Vec<Applied>,
     /// 開いている `{`。
     blocks: Vec<Open>,
     /// 開いているブロックの `&` の表すクラスの、`sheet.classes` での番号。それぞれの最後のクラスだけを
@@ -141,7 +143,7 @@ impl Reader<'_> {
                     escaped = self.at;
                 }
                 b'(' => {
-                    if let Some(end) = self.url_end() {
+                    if let Some(end) = self.lexer.url_end(self.at) {
                         self.at = end;
                     } else {
                         self.at += 1;
@@ -165,16 +167,6 @@ impl Reader<'_> {
         while !self.blocks.is_empty() {
             self.close();
         }
-    }
-
-    /// `(` の前が `url` で、引用符がなければ、その終わり。
-    fn url_end(&self) -> Option<usize> {
-        let start = self.at.checked_sub(3)?;
-        let is_longer = start > 0 && self.lexer.byte(start - 1).is_some_and(is_name);
-        if is_longer {
-            return None;
-        }
-        self.lexer.bare_url(start).map(|(_, _, end)| end)
     }
 
     fn is_opaque(&self) -> bool {
@@ -307,6 +299,9 @@ impl Reader<'_> {
     fn unfinished(&self, start: usize) -> Option<usize> {
         let value = if self.lexer.byte(start) == Some(b'@') {
             let (word, after) = self.at_word(start);
+            if word == "apply" {
+                return self.unfinished_apply(after);
+            }
             let words = ["import", "use", "forward", "charset"];
             let mut words = words.iter();
             let is_variable =
@@ -323,8 +318,56 @@ impl Reader<'_> {
         };
         // `--x:` の次の行の `{` は、その値。
         let value = self.lexer.trivia(value, self.at);
-        let line = value + self.lexer.source[value..self.at].find('\n')? + 1;
+        let line = self.next_line(value)?;
         (self.lexer.trivia(line, self.at) < self.at).then_some(line)
+    }
+
+    /// `;` を忘れた `@apply` の、`start` から続く名前の後ろの行の始まり。
+    ///
+    /// 複数行に書いたものは、どこからが次の規則かが決まらない。名前だけの行を続きとみなす。
+    /// 要素の名前だけの行（`ul` の次の行に `li.a {`）も当たり、規則の始まりが `li.a` からになる。
+    fn unfinished_apply(&self, start: usize) -> Option<usize> {
+        let mut line = self.next_line(start)?;
+        loop {
+            let first = self.lexer.trivia(line, self.at);
+            if self.is_statement(first) || self.declared_value(first).is_some() {
+                return Some(line);
+            }
+            let Some(next) = self.next_line(first) else {
+                return Some(line);
+            };
+            if !are_applicable(&self.lexer.source[first..next]) {
+                return Some(line);
+            }
+            line = next;
+        }
+    }
+
+    /// `at` からの、コメントや式の外の改行の後ろ。
+    fn next_line(&self, mut at: usize) -> Option<usize> {
+        while at < self.at {
+            if self.lexer.byte(at) == Some(b'\n') {
+                return Some(at + 1);
+            }
+            at = self.lexer.step(at);
+        }
+        None
+    }
+
+    /// `at` の `@` が、文の始まりか。`@container` や `@md:p-4` は、Tailwind のクラス。
+    fn is_statement(&self, at: usize) -> bool {
+        if at >= self.at || self.lexer.byte(at) != Some(b'@') {
+            return false;
+        }
+        let (word, after) = self.at_word(at);
+        let is_space = |at: usize| {
+            let byte = self.lexer.byte(at);
+            byte.is_none_or(|byte| byte.is_ascii_whitespace())
+        };
+        let is_variable = self.lexer.byte(after) == Some(b':') && is_space(after + 1);
+        !word.is_empty()
+            && !word.starts_with("container")
+            && (after >= self.at || is_space(after) || is_variable)
     }
 
     /// Less の、`.name(…)` の形の定義か。
@@ -344,12 +387,23 @@ impl Reader<'_> {
         }
     }
 
-    /// `@import` などの読み込むファイルを加える。
+    /// `@import` などの読み込むファイルと、`@apply` の範囲を加える。
     fn statement_in(&mut self, start: usize, end: usize) {
         if start >= end || self.lexer.byte(start) != Some(b'@') {
             return;
         }
         let (word, mut at) = self.at_word(start);
+        if word == "apply" {
+            // `;` を忘れて、もう 1 つ続けたもの。
+            while let Some(next) = self.apply(at, end) {
+                let (word, after) = self.at_word(next);
+                if word != "apply" {
+                    return;
+                }
+                at = after;
+            }
+            return;
+        }
         let syntax = self.lexer.syntax;
         let is_import = word.eq_ignore_ascii_case("import");
         if !is_import && !(syntax == Syntax::Scss && matches!(word, "use" | "forward")) {
@@ -386,6 +440,46 @@ impl Reader<'_> {
                 at = self.lexer.step(at);
             }
         }
+    }
+
+    /// `@apply` の後ろの `start..end` を加える。`;` を忘れたときは、次の宣言の前までで、
+    /// それが `@` から始まるなら、その位置を返す。
+    fn apply(&mut self, start: usize, mut end: usize) -> Option<usize> {
+        let is_space = |byte: u8| byte.is_ascii_whitespace();
+        if start >= end || !self.lexer.byte(start).is_some_and(is_space) {
+            return None;
+        }
+        let mut next = None;
+        let first = start + 1;
+        let mut holes = Vec::new();
+        let mut at = start;
+        while at < end {
+            let hole = self.lexer.comment(at).or_else(|| self.lexer.hole(at));
+            if let Some(after) = hole {
+                let after = after.min(end);
+                holes.push(TextRange::at(at, after - at));
+                at = after;
+                continue;
+            }
+            if self.lexer.byte(at) == Some(b'\n') {
+                let space = self.lexer.source.as_bytes()[at..end].iter();
+                let line = at + space.take_while(|byte| is_space(**byte)).count();
+                let is_statement = line < end && self.is_statement(line);
+                if is_statement || line < end && self.declared_value(line).is_some() {
+                    end = at.max(first);
+                    next = is_statement.then_some(line);
+                    break;
+                }
+                at = line;
+                continue;
+            }
+            at = self.lexer.step(at);
+        }
+        self.applied.push(Applied {
+            range: TextRange::at(first, end - first),
+            holes,
+        });
+        next
     }
 
     fn starts_url(&self, at: usize) -> bool {
@@ -561,6 +655,83 @@ impl Reader<'_> {
             }
         }
     }
+}
+
+/// [`may_be_applied`] で見る長さの、合計の上限。
+const MAX_LOOKED: usize = 1 << 16;
+
+/// `offset` が `@apply` の中でありうるか。中なら、必ず真。
+///
+/// [`Reader::apply`] の範囲は、`@apply` から、文字列などの外の `;`・`{`・`}` の前まで。前にある
+/// `@apply` のどれからも届かなければ、中ではない。コメントの中のものなども区別せずに調べる。
+pub fn may_be_applied(source: &str, syntax: Syntax, offset: usize) -> bool {
+    const MARK: &str = "@apply";
+    let lexer = Lexer { source, syntax };
+    let mut looked = 0;
+    let mut at = 0;
+    while let Some(found) = source.get(at..offset).and_then(|rest| rest.find('@')) {
+        at += found;
+        if !source[at..].starts_with(MARK) {
+            at += 1;
+            continue;
+        }
+        let start = at + MARK.len();
+        let mut end = start;
+        loop {
+            match lexer.byte(end) {
+                _ if end >= offset => return true,
+                Some(b'}') => break,
+                // Less では、閉じていない `(` の後ろの `;` は、文を終わらせない。
+                Some(b';') if syntax != Syntax::Less => break,
+                Some(b'{') => match lexer.hole(end - 1).filter(|after| *after > end) {
+                    Some(after) => end = after,
+                    None => break,
+                },
+                Some(b'(') => end = lexer.url_end(end).unwrap_or(end + 1),
+                // [`Reader::run`] と同じく、`(` で見分ける。`curl(` は当たらない。
+                Some(b'u' | b'U') => end += 1,
+                _ => end = lexer.step(end),
+            }
+        }
+        looked += end - start;
+        if looked > MAX_LOOKED {
+            return true;
+        }
+        at = start;
+    }
+    false
+}
+
+/// `line` が、`@apply` に書く名前だけでできているか。クラスのセレクターは当たらない。
+fn are_applicable(line: &str) -> bool {
+    let mut depth = 0_usize;
+    let mut before = b' ';
+    for byte in line.bytes() {
+        let is_part = match byte {
+            b'[' => {
+                depth += 1;
+                true
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+                true
+            }
+            _ if depth > 0 => true,
+            // `w-1.5`。
+            b'.' => before.is_ascii_digit(),
+            b'@' | b'*' => before.is_ascii_whitespace() || before == b':',
+            _ => {
+                is_name(byte)
+                    || byte.is_ascii_whitespace()
+                    || matches!(byte, b':' | b'/' | b'!' | b'%')
+            }
+        };
+        if !is_part {
+            return false;
+        }
+        before = byte;
+    }
+    depth == 0
 }
 
 /// `@keyframes` と、`-webkit-` などの付いたもの。

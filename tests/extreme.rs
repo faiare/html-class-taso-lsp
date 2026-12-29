@@ -219,7 +219,7 @@ fn entries_among_many_stylesheets_are_found_quickly() {
         html_class_taso_lsp::language::Syntax::Css,
     );
     let summary = Arc::new(Summary {
-        sheet,
+        sheet: sheet.into(),
         stored: None,
     });
     let start = Instant::now();

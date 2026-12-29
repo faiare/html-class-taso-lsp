@@ -36,15 +36,14 @@ pub struct Pointed {
 /// カーソル `offset` のクラスの宣言。クラス名の上でないか、宣言がなければ `None`。
 #[must_use]
 pub fn declarations(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<Pointed> {
-    let list = page.list_at(offset)?;
+    let (list, used_for) = page.list_at(offset)?;
     let words = list.words(&page.source);
     let word = words.into_iter().find(|word| word.range.touches(offset))?;
     let is_same = |class: &Class| *class.name == *word.name;
-    let own = page.own_classes().iter().map(|class| (path, class));
-    let shared = index.classes(path).map(|found| (found.path, found.class));
     let mut rules = HashSet::new();
-    let found = own
-        .chain(shared)
+    let found = index
+        .usable(path, page, used_for)
+        .map(|(declared, class)| (declared.unwrap_or(path), class))
         .filter(|(_, class)| is_same(class))
         .filter(|(path, class)| rules.insert((*path, class.rule)));
     let mut places = Vec::new();

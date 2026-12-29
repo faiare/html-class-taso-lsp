@@ -1,4 +1,4 @@
-// 入口の Tailwind を動かして、クラスとバリアントの一覧を取り出す。
+// 入口の Tailwind を動かして、クラスとバリアントの一覧か、クラスの CSS を取り出す。
 //
 // 使う口は、どれも Tailwind の非公開の API で、公式の言語サーバーも使っている。
 
@@ -11,16 +11,30 @@ const { entry } = host;
 const base = dirname(entry);
 delete globalThis.__host;
 
+/** 返す CSS の長さの上限。見せるのは、初めの方だけ。 */
+const MAX_CSS = 10_000;
+
 /** v3 の設定から。 */
 async function fromConfig(home) {
   const { createContext } = load(join(home, 'lib/lib/setupContextUtils.js'));
   const resolveConfig = load(mustFind('./resolveConfig', home, REQUIRE));
   const context = createContext((resolveConfig.default ?? resolveConfig)(await importDefault(entry)));
-  // 3.0 と 3.1 には `getVariants` がなく、名前だけが分かる。
-  const names = () => Array.from(context.variantMap.keys(), name => ({ name }));
-  // 3.2 までは、引数を見ずに、名前だけを返す。
-  const list = context.getClassList({ includeMetadata: true });
-  return { list, prefix: null, variants: context.getVariants?.() ?? names() };
+  return {
+    list() {
+      // 3.0 と 3.1 には `getVariants` がなく、名前だけが分かる。
+      const names = () => Array.from(context.variantMap.keys(), name => ({ name }));
+      // 3.2 までは、引数を見ずに、名前だけを返す。
+      const list = context.getClassList({ includeMetadata: true });
+      return { list, prefix: null, variants: context.getVariants?.() ?? names() };
+    },
+    explain(name) {
+      const { generateRules } = load(join(home, 'lib/lib/generateRules.js'));
+      const rules = [...generateRules(new Set([name]), context)];
+      // 3.2 より前は、並べる順を整数で持つ。
+      const sorted = context.offsets?.sort(rules) ?? rules.sort(([one], [other]) => (one < other ? -1 : Number(one > other)));
+      return sorted.map(([, rule]) => rule.toString()).join('\n');
+    },
+  };
 }
 
 /** v4 の CSS から。 */
@@ -56,7 +70,10 @@ async function fromStylesheet(home) {
       return { base: from, module: kind === 'config' ? {} : () => {}, path: '' };
     },
   });
-  return { list: system.getClassList(), prefix: system.theme.prefix ?? null, variants: system.getVariants() };
+  return {
+    list: () => ({ list: system.getClassList(), prefix: system.theme.prefix ?? null, variants: system.getVariants() }),
+    explain: name => system.candidatesToCss([name])[0],
+  };
 }
 
 /** Tailwind の置き場所。v4 では、ビルドの道具だけを入れて、その依存として入っていることがある。 */
@@ -89,7 +106,8 @@ function group(list) {
   return [...groups.values()];
 }
 
-async function extract() {
+/** 入口の Tailwind を動かす。この版では使われない入口なら `undefined`。 */
+async function start() {
   const home = findHome();
   const { version } = readPackage(home);
   // 版の番号でなく中身で見分ける。開発版の番号は `0.0.0-insiders.…`。
@@ -97,8 +115,16 @@ async function extract() {
   const isThree = host.stat(join(home, 'lib/lib/setupContextUtils.js')) === 1;
   const isFour = !isThree && host.stat(join(home, 'dist/lib.js')) === 1;
   if (!isThree && !isFour) throw new Error(`Tailwind CSS ${version} is not supported: 3.0 or later is required`);
-  if (isStylesheet !== isFour) return { isEntry: false };
-  const { list, prefix, variants } = await (isFour ? fromStylesheet(home) : fromConfig(home));
+  if (isStylesheet !== isFour) return undefined;
+  const system = await (isFour ? fromStylesheet(home) : fromConfig(home));
+  return { version, ...system };
+}
+
+async function extract() {
+  const system = await start();
+  if (!system) return { isEntry: false };
+  const { version } = system;
+  const { list, prefix, variants } = system.list();
   return {
     version: String(version),
     prefix,
@@ -119,5 +145,28 @@ export default async function run() {
     return JSON.stringify(await extract());
   } catch (error) {
     return JSON.stringify({ failure: explain(error) });
+  }
+}
+
+let opened;
+
+/** [`explain`] を使えるようにする。できなければ、その理由を返す。 */
+export async function open() {
+  try {
+    opened = await start();
+    return opened ? undefined : 'not used by the installed Tailwind CSS';
+  } catch (error) {
+    return explain(error);
+  }
+}
+
+/** クラス `name` の CSS。Tailwind のクラスでなければ `undefined`。 */
+export function explainClass(name) {
+  try {
+    const css = opened.explain(name);
+    return css ? String(css).slice(0, MAX_CSS).toWellFormed() : undefined;
+  } catch {
+    // プラグインが、受け取れない値で投げることがある。
+    return undefined;
   }
 }

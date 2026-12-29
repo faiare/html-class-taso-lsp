@@ -422,10 +422,17 @@ fn a_closed_input_ends_the_server() {
 const TAILWIND: &str = r"
 exports.__unstable__loadDesignSystem = async css => {
   if (css.includes('fail')) throw new Error('failed on purpose');
+  const values = new Map(Array.from(css.matchAll(/--x-(\w+): (\w+)/g), ([, name, value]) => [name, value]));
+  const explain = name => {
+    if (name === 'slow') for (;;) {}
+    const free = /^p-\[(.+)\]$/.exec(name)?.[1] ?? values.get(name);
+    return free === undefined ? null : `.${name.replace(/\W/g, '\\$&')} {\n  x: ${free};\n}\n`;
+  };
   return {
     theme: { prefix: css.includes('prefix(tw)') || css.includes('./app.css') ? 'tw' : null },
     getClassList: () => (css.match(/--x-\w+/g) ?? []).map(name => [name.slice(4), { modifiers: [] }]),
     getVariants: () => [{ name: 'hover', values: [], isArbitrary: false, hasDash: true }],
+    candidatesToCss: names => names.map(explain),
   };
 };
 ";
@@ -637,5 +644,221 @@ fn applied_classes_are_answered_in_stylesheets() {
         client.request("textDocument/hover", &at(&path, 0, 2)),
         Value::Null
     );
+    client.finish();
+}
+
+const MARKDOWN: &str = "markdown";
+
+/// ホバーを `format` で受け取り、抽出を待った相手。
+fn hovering(root: &Path, page: &Path, source: &str, format: &str) -> Client {
+    let capabilities = json!({"textDocument": {"hover": {"contentFormat": [format]}}});
+    let mut client = Client::open(root, &capabilities);
+    client.did_open(page, source);
+    settled(&mut client, page);
+    client
+}
+
+fn hovered(client: &mut Client, path: &Path, (line, column): (usize, usize)) -> Value {
+    client.request("textDocument/hover", &at(path, line, column))
+}
+
+#[test]
+fn utilities_are_shown_after_the_rules_of_stylesheets() {
+    let entry = "@import \"tailwindcss\";\n@theme { --x-one: 1; --x-two: 2 }";
+    let (root, page, _) = with_tailwind("hover", entry);
+    write_file(&root.join("own.css"), ".one { color: red }\n.own {}\n");
+    let source = "<p class='one two own p-[3px] none'>";
+    write_file(&page, source);
+    let own = "/* own.css:1 */\n.one { color: red }";
+    let one = "/* Tailwind CSS 4.3.5 (app.css) */\n.one {\n  x: 1;\n}";
+    let two = "/* Tailwind CSS 4.3.5 (app.css) */\n.two {\n  x: 2;\n}";
+    let free = "/* Tailwind CSS 4.3.5 (app.css) */\n.p\\-\\[3px\\] {\n  x: 3px;\n}";
+    let fenced = |text: &str| format!("```css\n{text}\n```");
+
+    let mut client = hovering(&root, &page, source, MARKDOWN);
+    let place = after(source, "class='o");
+    let found = hovered(&mut client, &page, place);
+    let both = format!("{}\n\n{}", fenced(own), fenced(one));
+    assert_eq!(
+        found["contents"],
+        json!({"kind": "markdown", "value": both})
+    );
+    let range = json!({"start": {"line": 0, "character": 10}, "end": {"line": 0, "character": 13}});
+    assert_eq!(found["range"], range);
+    for (needle, expected) in [("tw", two), ("p-[", free)] {
+        let shown = client.hover(&page, after(source, needle));
+        assert_eq!(shown, fenced(expected), "{needle}");
+    }
+    let shown = client.hover(&page, after(source, "ow"));
+    assert_eq!(shown, fenced("/* own.css:2 */\n.own {}"));
+    // どちらにもないもの。
+    let found = hovered(&mut client, &page, after(source, "non"));
+    assert_eq!(found, Value::Null);
+    client.finish();
+
+    let mut client = hovering(&root, &page, source, "plaintext");
+    let found = hovered(&mut client, &page, place);
+    let both = format!("{own}\n\n{one}");
+    assert_eq!(
+        found["contents"],
+        json!({"kind": "plaintext", "value": both})
+    );
+    client.finish();
+}
+
+#[test]
+fn applied_utilities_are_shown_in_stylesheets() {
+    let entry = "@import \"tailwindcss\";\n@theme { --x-one: 1 }";
+    let (root, page, _) = with_tailwind("hover-apply", entry);
+    let sheet = ".a { @apply one p-[3px]; }\n";
+    let path = root.join("other.css");
+    write_file(&path, sheet);
+    let mut client = hovering(&root, &page, PAGE, "plaintext");
+    client.did_open_as("css", &path, sheet);
+    let shown = client.hover(&path, after(sheet, "@apply o"));
+    assert!(
+        shown.starts_with("/* Tailwind CSS 4.3.5 (app.css) */\n.one {"),
+        "{shown}"
+    );
+    let shown = client.hover(&path, after(sheet, "p-["));
+    assert!(shown.contains("x: 3px;"), "{shown}");
+    client.finish();
+}
+
+#[test]
+fn saved_entries_change_what_is_shown() {
+    let entry = "@import \"tailwindcss\";\n@theme { --x-one: 1 }";
+    let (root, page, css) = with_tailwind("hover-saved", entry);
+    let source = "<p class='one'>";
+    write_file(&page, source);
+    let mut client = hovering(&root, &page, source, "plaintext");
+    let place = after(source, "class='o");
+    assert!(client.hover(&page, place).contains("x: 1;"));
+    // 保存していない編集は、使わない。
+    client.did_open_as("css", &css, &entry.replace(": 1", ": 9"));
+    assert!(client.hover(&page, place).contains("x: 1;"));
+    for value in ["2", "3"] {
+        write_file(&css, &entry.replace(": 1", &format!(": {value}")));
+        client.file_changed(&css, 2);
+        // 子がまだいても、次のホバーは新しい内容。
+        let shown = client.hover(&page, place);
+        assert!(shown.contains(&format!("x: {value};")), "{shown}");
+    }
+    let manifest = root.join("node_modules/tailwindcss/package.json");
+    write_file(&manifest, &version("4.4.0"));
+    client.file_changed(&manifest, 2);
+    settled(&mut client, &page);
+    let shown = client.hover(&page, place);
+    assert!(
+        shown.starts_with("/* Tailwind CSS 4.4.0 (app.css) */"),
+        "{shown}"
+    );
+    client.finish();
+}
+
+/// 同じ近さの入口は順に尋ね、初めに答えたものを見せる。
+#[test]
+fn the_entry_that_knows_the_class_is_named() {
+    let entry = "@import \"tailwindcss\";\n@theme { --x-one: 1 }";
+    let (root, page, _) = with_tailwind("hover-entries", entry);
+    let other = "@import \"tailwindcss\";\n@theme { --x-two: 2 }";
+    write_file(&root.join("b.css"), other);
+    let source = "<p class='one two'>";
+    write_file(&page, source);
+    let mut client = hovering(&root, &page, source, "plaintext");
+    for (needle, name) in [
+        ("class='o", "app.css"),
+        ("tw", "b.css"),
+        ("class='o", "app.css"),
+    ] {
+        let shown = client.hover(&page, after(source, needle));
+        let title = format!("/* Tailwind CSS 4.3.5 ({name}) */");
+        assert!(shown.starts_with(&title), "{needle}: {shown}");
+    }
+    client.finish();
+}
+
+/// ディレクトリの名前で、コメントが閉じない。
+#[cfg(unix)]
+#[test]
+fn the_title_stays_in_its_comment() {
+    let package = version("4.3.5");
+    let root = project(
+        "hover-comment",
+        &[
+            ("x*/app.css", "@import \"tailwindcss\";"),
+            ("node_modules/tailwindcss/package.json", &package),
+            ("node_modules/tailwindcss/dist/lib.js", TAILWIND),
+        ],
+    );
+    let page = root.join("x*/page.html");
+    let source = "<p class='p-[1px]'>";
+    write_file(&page, source);
+    let mut client = Client::open(&root, &json!({}));
+    client.did_open(&page, source);
+    let limit = Instant::now() + Duration::from_secs(30);
+    let shown = loop {
+        let shown = client.hover(&page, (0, 11));
+        if !shown.is_empty() {
+            break shown;
+        }
+        assert!(Instant::now() < limit);
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        shown.starts_with("/* Tailwind CSS 4.3.5 (x* /app.css) */\n"),
+        "{shown}"
+    );
+    client.finish();
+}
+
+/// ホバーが Tailwind を待つ間も、ほかの要求に答える。待っているホバーは取り消せる。
+#[test]
+fn completion_is_answered_while_hovers_wait() {
+    let entry = "@import \"tailwindcss\";\n@theme { --x-one: 1 }";
+    let (root, page, _) = with_tailwind("hover-waits", entry);
+    let source = "<p class='slow one'>";
+    write_file(&page, source);
+    let mut client = hovering(&root, &page, source, "plaintext");
+    let start = Instant::now();
+    let slow = client.send("textDocument/hover", &at(&page, 0, 11));
+    // 応える側のスレッドより多くても、詰まらない。
+    let count = 2 * thread::available_parallelism().map_or(8, usize::from);
+    let waiting: Vec<_> = (0..count)
+        .map(|_| client.send("textDocument/hover", &at(&page, 0, 16)))
+        .collect();
+    for _ in 0..3 {
+        assert!(client.completed(&page, (0, 10)).is_some());
+    }
+    assert!(client.others.is_empty(), "{:?}", client.others);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    for id in &waiting {
+        client.notify("$/cancelRequest", &json!({"id": id}));
+    }
+    for id in waiting {
+        assert_eq!(client.response(id)["error"]["code"], -32800);
+    }
+    // 打ち切ったものは null で、次からは、また答える。
+    assert_eq!(client.response(slow)["result"], Value::Null);
+    assert!(client.hover(&page, (0, 16)).contains("x: 1;"));
+    let errors = client.finish();
+    assert!(errors.contains("cannot explain classes"), "{errors}");
+}
+
+/// 待つ間に文書が変われば、前の位置への答えは返さない。
+#[test]
+fn hovers_waiting_across_an_edit_are_answered_once() {
+    let (root, page, _) = with_tailwind("hover-edited", "@import \"tailwindcss\";");
+    let source = "<p class='slow'>";
+    write_file(&page, source);
+    let mut client = hovering(&root, &page, source, "plaintext");
+    let id = client.send("textDocument/hover", &at(&page, 0, 11));
+    client.did_change(&page, &json!([{"text": PAGE}]));
+    assert_eq!(client.response(id)["error"]["code"], -32801);
+    // 終わる前に閉じても、サーバーは残った子を待ち続けない。
     client.finish();
 }

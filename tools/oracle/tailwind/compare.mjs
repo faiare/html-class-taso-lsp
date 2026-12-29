@@ -1,4 +1,4 @@
-// 本物の Tailwind から、Node.js で取り出した一覧と、このサーバーの抽出した一覧を比べる。
+// 本物の Tailwind から、Node.js で取り出した一覧とクラスの CSS を、このサーバーのものと比べる。
 //
 // 使い方: node tools/oracle/tailwind/compare.mjs [ディレクトリ]...
 // サーバーと同じように、子プロセスの中で抽出する。
@@ -6,7 +6,8 @@
 // `cargo build --release --bins --examples` を済ませておく。
 
 import { execFile } from 'node:child_process';
-import { readdirSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -39,6 +40,40 @@ function difference(one, other, path = '') {
   return undefined;
 }
 
+/** CSS を比べるクラス。一覧から間を空けて選んだものと、バリアントを付けたものと、一覧にないもの。 */
+function namesFrom({ classes, variants, prefix }) {
+  const isWritable = name => name && !/[\s]/.test(name);
+  const some = classes.filter((name, at) => at % 7 === 0 && isWritable(name));
+  const simple = classes.find(name => /(?:^|-)underline$/.test(name)) ?? some[0];
+  const varied = variants.flatMap(({ name, values, hasDash }) => [
+    `${name}:${simple}`,
+    ...values.slice(0, 3).map(value => `${name}${hasDash ? '-' : ''}${value}:${simple}`),
+  ]);
+  const others = ['p-[3px]', '-mt-4', '!p-4', 'p-4!', 'bg-red-500/50', 'md:hover:p-4', '[color:red]', 'none-such', 'a"b\\c', '😀'];
+  const names = [...some, ...varied.filter(isWritable), ...others];
+  // 同じものを 2 度尋ねても、同じ答えになる。
+  return [...names, ...names.slice(0, 50)].map(name => (prefix ? `${prefix}:${name}` : name));
+}
+
+async function checkStyles(entry, names) {
+  const directory = mkdtempSync(join(tmpdir(), 'taso-oracle-'));
+  try {
+    const list = join(directory, 'names.txt');
+    writeFileSync(list, names.join('\n'));
+    const [found, reference] = await Promise.all([
+      run(extract, [`--css=${list}`, server, entry], options),
+      run(process.execPath, [join(here, 'reference.cjs'), entry, list], options),
+    ]);
+    const [ours, theirs] = [JSON.parse(found.stdout), JSON.parse(reference.stdout)];
+    const at = names.findIndex((_, at) => ours[at] !== theirs[at]);
+    if (at >= 0) return `CSS of ${names[at]}: ${JSON.stringify(theirs[at])} / ${JSON.stringify(ours[at])}`;
+    compared += ours.filter(Boolean).length;
+    return ours.length === names.length ? undefined : 'a different number of answers';
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
+}
+
 /** 食い違いか失敗の説明。一致すれば `undefined`。 */
 async function check(entry) {
   // v4 の `@config` で読む設定は、それだけでは入口にならない。
@@ -50,7 +85,8 @@ async function check(entry) {
     ]);
     if (isUnused) return 'extracted from a configuration that is not an entry';
     if (found.stderr.includes('skipped')) return found.stderr.trim();
-    return difference(JSON.parse(reference.stdout), JSON.parse(found.stdout));
+    const listed = JSON.parse(found.stdout);
+    return difference(JSON.parse(reference.stdout), listed) ?? (await checkStyles(entry, namesFrom(listed)));
   } catch (error) {
     const isExpected = isUnused && String(error.stderr).includes('not used by the installed Tailwind CSS');
     return isExpected ? undefined : error.stderr || error.message;
@@ -60,6 +96,7 @@ async function check(entry) {
 const given = process.argv.slice(2).map(path => resolve(path));
 const entries = (given.length ? given : [here]).flatMap(directory => [...entriesBelow(directory)]);
 const problems = new Map();
+let compared = 0;
 const waiting = [...entries];
 await Promise.all(Array.from({ length: 4 }, async () => {
   while (waiting.length > 0) {
@@ -72,5 +109,5 @@ for (const entry of entries) {
   console.log(problem ? `NG ${name}\n   ${problem}` : `ok ${name}`);
 }
 const failures = entries.filter(entry => problems.get(entry)).length;
-console.log(`${entries.length} entries, ${failures} differences`);
+console.log(`${entries.length} entries, ${compared} classes with CSS, ${failures} differences`);
 process.exitCode = failures || entries.length === 0 ? 1 : 0;

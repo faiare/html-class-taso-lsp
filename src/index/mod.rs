@@ -44,6 +44,8 @@ pub struct Index {
     imported: Arc<Imported>,
     /// 入口ごとの、抽出の様子。
     entries: BTreeMap<Arc<Path>, Entry>,
+    /// 最後に付けた [`Entry::version`]。
+    last_version: u64,
 }
 
 /// スタイルシートの読み込む、作業フォルダーの一覧にないファイル。`node_modules` の中のものなど。
@@ -88,6 +90,8 @@ pub struct Entry {
     pub is_pending: bool,
     /// 抽出しているか。その間に変わったら、`is_pending` も真になる。
     pub is_running: bool,
+    /// 使うファイルが変わるたびに、これまでにない値にする。
+    pub version: u64,
 }
 
 /// 宣言の場所。
@@ -211,8 +215,11 @@ impl Index {
                 .extend(entries.filter_map(|path| Some(self.files.get_key_value(path)?.0.clone())));
         }
         let mut before = std::mem::take(&mut self.entries);
+        self.last_version += 1;
+        let version = self.last_version;
         let entries = found.into_iter().map(|path| {
-            let entry = before.remove(&path).unwrap_or_else(Entry::new);
+            let entry = before.remove(&path);
+            let entry = entry.unwrap_or_else(|| Entry::new(version));
             (path, entry)
         });
         self.entries = entries.collect();
@@ -262,12 +269,16 @@ impl Index {
             through.extend(entries.cloned());
         }
         let mut is_found = false;
+        self.last_version += 1;
         for (path, entry) in &mut self.entries {
             let is_outdated = is_changed(path)
                 || through.contains(path)
                 || entry.files.iter().any(|file| is_changed(file))
                 || installed.iter().any(|above| path.starts_with(above));
-            entry.is_pending |= is_outdated;
+            if is_outdated {
+                entry.is_pending = true;
+                entry.version = self.last_version;
+            }
             is_found |= is_outdated;
         }
         is_found
@@ -328,11 +339,14 @@ impl Index {
     #[must_use]
     pub fn is_extracting(&self, path: &Path) -> bool {
         let entries: Vec<_> = self.entries_for(path).collect();
-        let done = entries.iter().filter(|(_, entry)| entry.catalog.is_some());
-        let nearest = done.map(|(depth, _)| *depth).max();
+        let done = entries
+            .iter()
+            .filter(|(_, _, entry)| entry.catalog.is_some());
+        let nearest = done.map(|(depth, _, _)| *depth).max();
         let mut entries = entries.iter();
-        entries
-            .any(|(depth, entry)| (entry.is_pending || entry.is_running) && Some(*depth) >= nearest)
+        entries.any(|(depth, _, entry)| {
+            (entry.is_pending || entry.is_running) && Some(*depth) >= nearest
+        })
     }
 
     /// ファイル `path` で使える、スタイルシートのクラス。同じ名前が何度も現れることがある。
@@ -383,23 +397,32 @@ impl Index {
     /// ファイル `path` に当てる一覧。いちばん近い入口のもので、同じ近さならそのすべて。
     #[must_use]
     pub fn catalogs_for(&self, path: &Path) -> Vec<&Arc<Catalog>> {
+        let near = self.nearest_entries(path).into_iter();
+        near.map(|(_, _, catalog)| catalog).collect()
+    }
+
+    /// ファイル `path` に当てる入口と、その一覧。[`Self::catalogs_for`] と同じ順。
+    #[must_use]
+    pub fn nearest_entries(&self, path: &Path) -> Vec<(&Path, &Entry, &Arc<Catalog>)> {
         let entries = self.entries_for(path);
         // 抽出できなかった入口は、使っていない古い設定かもしれない。
-        let done = entries.filter_map(|(depth, entry)| Some((depth, entry.catalog.as_ref()?)));
+        let done = entries.filter_map(|(depth, path, entry)| {
+            Some((depth, (path, entry, entry.catalog.as_ref()?)))
+        });
         let done: Vec<_> = done.collect();
         let nearest = done.iter().map(|(depth, _)| *depth).max();
         let near = done.into_iter();
         let near = near.filter(|(depth, _)| Some(*depth) == nearest);
-        near.map(|(_, catalog)| catalog).collect()
+        near.map(|(_, found)| found).collect()
     }
 
     /// 同じ作業フォルダーの入口と、その近さ。
-    fn entries_for(&self, path: &Path) -> impl Iterator<Item = (usize, &Entry)> {
+    fn entries_for(&self, path: &Path) -> impl Iterator<Item = (usize, &Path, &Entry)> {
         let folder = self.folder(path);
         let entries = self.entries.iter();
         let entries =
             entries.filter(move |(entry, _)| folder.is_some() && self.folder(entry) == folder);
-        entries.map(move |(entry, state)| (shared(entry, path), state))
+        entries.map(move |(entry, state)| (shared(entry, path), &**entry, state))
     }
 
     /// 利用者に見せる、ファイルの短い名前。区切りは `/`。
@@ -426,13 +449,14 @@ impl Index {
 }
 
 impl Entry {
-    fn new() -> Self {
+    fn new(version: u64) -> Self {
         Self {
             catalog: None,
             size: 0,
             files: Arc::default(),
             is_pending: true,
             is_running: false,
+            version,
         }
     }
 }

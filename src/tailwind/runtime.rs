@@ -12,6 +12,7 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::Receiver;
 use std::thread;
 
 use rquickjs::context::EvalOptions;
@@ -96,15 +97,10 @@ impl Loader for Load {
 
 /// 入口 `path` での結果の JSON と、読んだファイル。いつまでも終わらないことがある。
 pub fn run(path: &Path) -> Result<(String, Vec<PathBuf>), String> {
-    let real = path.canonicalize().map_err(|error| error.to_string())?;
-    let entry = to_script(&real).ok_or("the path is not valid Unicode")?;
-    let run = thread::Builder::new()
-        .name("tailwind".into())
-        .stack_size(STACK)
-        .spawn(move || run_here(&entry))
-        .map_err(|error| error.to_string())?;
-    let result = run.join();
-    let (written, files) = result.map_err(|_| "the extraction panicked")??;
+    let (written, files, real) = on_own_stack(path, |main| {
+        let run: Function = main.get("default")?;
+        finish(&run.call(())?)
+    })?;
     let mut files: Vec<_> = files
         .iter()
         .map(|file| as_given(file, path, &real))
@@ -115,26 +111,69 @@ pub fn run(path: &Path) -> Result<(String, Vec<PathBuf>), String> {
     Ok((written, files))
 }
 
-fn run_here(entry: &str) -> Result<(String, BTreeSet<PathBuf>), String> {
+/// 入口 `path` の Tailwind を用意し、`names` に届くクラスの CSS を、1 つずつ `reply` に渡す。
+///
+/// `reply` には、用意ができたときに、まず `None` を渡す。Tailwind のクラスでないものも `None`。
+pub fn explain_all(
+    path: &Path,
+    names: Receiver<String>,
+    mut reply: impl FnMut(Option<String>) + Send + 'static,
+) -> Result<(), String> {
+    let (failure, _, _) = on_own_stack(path, move |main| {
+        let open: Function = main.get("open")?;
+        let failure: Option<String> = finish(&open.call(())?)?;
+        if failure.is_none() {
+            let explain: Function = main.get("explainClass")?;
+            reply(None);
+            for name in names {
+                reply(explain.call((name,))?);
+            }
+        }
+        Ok(failure)
+    })?;
+    failure.map_or(Ok(()), |cause| Err(clarify(&cause)))
+}
+
+/// 入口 `path` の `js/tailwind.js` で、`work` を動かした結果と、読んだファイルと、入口の実際の場所。
+fn on_own_stack<T: Send + 'static>(
+    path: &Path,
+    work: impl FnOnce(&Object) -> rquickjs::Result<T> + Send + 'static,
+) -> Result<(T, BTreeSet<PathBuf>, PathBuf), String> {
+    let real = path.canonicalize().map_err(|error| error.to_string())?;
+    let entry = to_script(&real).ok_or("the path is not valid Unicode")?;
+    let run = thread::Builder::new()
+        .name("tailwind".into())
+        .stack_size(STACK)
+        .spawn(move || run_here(&entry, work))
+        .map_err(|error| error.to_string())?;
+    let result = run.join();
+    let (result, files) = result.map_err(|_| "the extraction panicked")??;
+    Ok((result, files, real))
+}
+
+fn run_here<T>(
+    entry: &str,
+    work: impl FnOnce(&Object) -> rquickjs::Result<T>,
+) -> Result<(T, BTreeSet<PathBuf>), String> {
     let files = Files::default();
     let runtime = Runtime::new().map_err(|error| error.to_string())?;
     runtime.set_max_stack_size(JS_STACK);
     runtime.set_memory_limit(MEMORY);
     runtime.set_loader(Find, Load);
     let context = Context::full(&runtime).map_err(|error| error.to_string())?;
-    let written = context.with(|ctx| {
-        extract(&ctx, entry, &files)
+    let result = context.with(|ctx| {
+        import(&ctx, entry, &files)
+            .and_then(|main| work(&main))
             .catch(&ctx)
             .map_err(|error| clarify(&explain(&error)))
     })?;
-    Ok((written, files.take()))
+    Ok((result, files.take()))
 }
 
-fn extract(ctx: &Ctx, entry: &str, files: &Files) -> rquickjs::Result<String> {
+/// `js/tailwind.js` の公開するもの。
+fn import<'js>(ctx: &Ctx<'js>, entry: &str, files: &Files) -> rquickjs::Result<Object<'js>> {
     ctx.globals().set("__host", host(ctx, entry, files)?)?;
-    let main: Object = finish(&Module::import(ctx, "taso:tailwind")?)?;
-    let run: Function = main.get("default")?;
-    finish(&run.call(())?)
+    finish(&Module::import(ctx, "taso:tailwind")?)
 }
 
 /// 約束が決まるまで、待っている仕事とタイマーを動かす。

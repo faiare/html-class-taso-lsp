@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::classes::Word;
 use crate::index::Index;
-use crate::page::Page;
+use crate::page::{Page, Use};
 use crate::styles::Class;
 use crate::text::TextRange;
 
@@ -33,12 +34,19 @@ pub struct Pointed {
     pub omitted: usize,
 }
 
-/// カーソル `offset` のクラスの宣言。クラス名の上でないか、宣言がなければ `None`。
+/// カーソル `offset` のクラスの名前と、何のために書いたか。
 #[must_use]
-pub fn declarations(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<Pointed> {
+pub fn word_at(page: &Page, offset: u32) -> Option<(Word<'_>, Use<'_>)> {
     let (list, used_for) = page.list_at(offset)?;
     let words = list.words(&page.source);
     let word = words.into_iter().find(|word| word.range.touches(offset))?;
+    Some((word, used_for))
+}
+
+/// カーソル `offset` のクラスの宣言。クラス名の上でないか、宣言がなければ `None`。
+#[must_use]
+pub fn declarations(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<Pointed> {
+    let (word, used_for) = word_at(page, offset)?;
     let is_same = |class: &Class| *class.name == *word.name;
     let mut rules = HashSet::new();
     let found = index

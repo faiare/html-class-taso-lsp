@@ -44,8 +44,8 @@ use crate::page::Page;
 use crate::project::{
     Changes, Extracted, Opened, Update, extract, installed, is_indexed, load, reload,
 };
-use crate::tailwind::{Failure, Worker};
-use query::{Answer, Asked, Client, Document, Query, Snapshot, error};
+use crate::tailwind::{Explainer, Failure, Worker};
+use query::{Answer, Asked, Client, Document, Outcome, Query, Snapshot, error};
 
 /// 入れ子の深いファイルでも足りるように、広めに取る。
 const STACK: usize = 8 << 20;
@@ -231,6 +231,8 @@ struct Server {
     /// Tailwind の抽出。1 つずつ動かし、メモリを使いすぎない。
     extractor: ThreadPool,
     worker: Worker,
+    /// Tailwind のクラスの CSS を尋ねる先。
+    explainer: Explainer,
 
     snapshot: Snapshot,
     /// `snapshot` が変わるたびに増やす（[`Self::snapshot_changed`]）。
@@ -268,6 +270,7 @@ impl Server {
         let capabilities = &params["capabilities"];
         let workspace = &capabilities["workspace"];
         let folders = folders::initial(params);
+        let worker = Worker::own()?;
         Ok(Self {
             client: Client::new(params),
             events,
@@ -276,7 +279,8 @@ impl Server {
             // 0 は、CPU の数だけ。
             background: pool("background", 0)?,
             extractor: pool("extractor", 1)?,
-            worker: Worker::own()?,
+            explainer: Explainer::new(worker.clone())?,
+            worker,
             snapshot: Snapshot {
                 index: Arc::new(Index::new(folders)),
                 documents: Arc::default(),
@@ -422,14 +426,29 @@ impl Server {
             let snapshot = self.snapshot.clone();
             let client = self.client;
             let events = self.events.clone();
+            let explainer = self.explainer.clone();
             self.responders.spawn(move || {
-                let answer = guarded(client.locale, || {
+                let outcome = guarded(client.locale, || {
                     query.answer(&snapshot, client, has_index, &cancelled)
                 });
                 // 写しを先に手放し、メインループが索引を複製せずに書き換えられるようにする。
                 drop(snapshot);
                 // 取り消された要求なら、メインループが捨てる。
-                events.send(Event::Answered { ticket, answer }).ok();
+                let send = move |answer| {
+                    events.send(Event::Answered { ticket, answer }).ok();
+                };
+                match outcome {
+                    Ok(Outcome::Ready(answer)) => send(Ok(Some(answer))),
+                    Ok(Outcome::Waits) => send(Ok(None)),
+                    Err(error) => send(Err(error)),
+                    // 用意に時間がかかりうるので、ここでは待たず、補完などを止めない。
+                    Ok(Outcome::Asks(question, draft)) => {
+                        explainer.ask(question, cancelled, move |found| {
+                            let finish = || Some(draft.finish(found.as_ref()).into());
+                            send(guarded(client.locale, finish));
+                        });
+                    }
+                }
             });
         }
     }

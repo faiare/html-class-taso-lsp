@@ -188,6 +188,19 @@ def is_kept(typed, item):
     return all(character in left for character in typed.lower())
 
 
+def is_joined(text, start, end, language):
+    """`start` から `end` の名前が、文字列の端にあり、ほかの文字列とつなぐ記号に接しているか。
+
+    `'a extra' + 'p-4'` の `extra` は、動かすと `extrap-4` になるので、一部しか分からない。
+    """
+    # つなぐ記号と文字列の間には、括弧があってもよい。
+    plus = r"[+.]" if language == "php" else r"\+"
+    return bool(
+        re.match(rf"""["'][\s)\]]*{plus}""", text[end:])
+        or re.search(rf"""{plus}[\s(\[]*["']$""", text[:start])
+    )
+
+
 class Session:
     def __init__(self, seed, server, root, is_writable):
         self.random = random.Random(seed)
@@ -448,6 +461,8 @@ class Session:
         begin = max(after.rfind(space, 0, start) for space in " \t\r\n\"'") + 1
         around = after[begin:end] + after[end : end + 1]
         if item["kind"] != 7 or after[end : end + 1] not in tuple(" \n\"'") or re.search("[{}`<$]", around):
+            return
+        if is_joined(after, begin, end, document.language):
             return
         # 前の文字列とつながって、一部しか分からない語の直後。
         if start and after[start - 1] not in " \t\r\n\"'=:!":

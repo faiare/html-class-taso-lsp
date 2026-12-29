@@ -1,43 +1,84 @@
 //! ホバーへの答え。
 
 use std::path::Path;
+use std::sync::Arc;
 
 use lsp_types::Position;
 use serde_json::{Value, json};
 
 use super::query::{Client, Snapshot};
-use crate::hover::Rule;
+use crate::hover::{Hover, Rule};
 use crate::language::Syntax;
 use crate::locale::localized;
+use crate::page::Page;
+use crate::tailwind::{Explained, Question};
 
-pub fn answer(snapshot: &Snapshot, path: &Path, position: Position, client: Client) -> Value {
-    let Some(page) = snapshot.page(path) else {
-        return Value::Null;
-    };
+/// Tailwind の答えを加える前の答え。
+pub struct Draft {
+    hover: Hover,
+    page: Arc<Page>,
+    client: Client,
+}
+
+pub fn draft(
+    snapshot: &Snapshot,
+    path: &Path,
+    position: Position,
+    client: Client,
+) -> Option<Draft> {
+    let page = snapshot.page(path)?;
     let offset = client.encoding.at(&page.source, position);
     let text = |path: &Path| snapshot.text(path);
-    let Some(hover) = crate::hover::hover(&snapshot.index, path, &page, offset, text) else {
-        return Value::Null;
-    };
-    let omitted = hover.omitted;
-    let omitted = (omitted > 0).then(|| {
-        localized!(
-            client.locale,
-            "{omitted} more not shown",
-            "ほかに {omitted} か所"
-        )
-    });
-    let rules = hover.rules.into_iter();
-    let (kind, blocks): (_, Vec<String>) = if client.markdown {
-        ("markdown", rules.map(|rule| fenced(&rule)).collect())
-    } else {
-        ("plaintext", rules.map(|rule| rule.text).collect())
-    };
-    let blocks: Vec<String> = blocks.into_iter().chain(omitted).collect();
-    json!({
-        "contents": { "kind": kind, "value": blocks.join("\n\n") },
-        "range": client.encoding.range(page.source.as_bytes(), hover.range),
+    let hover = crate::hover::hover(&snapshot.index, path, &page, offset, text)?;
+    Some(Draft {
+        hover,
+        page,
+        client,
     })
+}
+
+impl Draft {
+    /// Tailwind に尋ねること。尋ねたら、答えを [`Self::finish`] に渡す。
+    pub fn question(&mut self) -> Option<Question> {
+        self.hover.question.take()
+    }
+
+    pub fn finish(self, explained: Option<&Explained>) -> Value {
+        let Self {
+            hover,
+            page,
+            client,
+        } = self;
+        let shown = |rule: Rule| {
+            if client.markdown {
+                fenced(&rule)
+            } else {
+                rule.text
+            }
+        };
+        let mut blocks: Vec<String> = hover.rules.into_iter().map(shown).collect();
+        let omitted = hover.omitted;
+        if omitted > 0 {
+            blocks.push(localized!(
+                client.locale,
+                "{omitted} more not shown",
+                "ほかに {omitted} か所"
+            ));
+        }
+        blocks.extend(explained.map(Rule::generated).map(shown));
+        if blocks.is_empty() {
+            return Value::Null;
+        }
+        let kind = if client.markdown {
+            "markdown"
+        } else {
+            "plaintext"
+        };
+        json!({
+            "contents": { "kind": kind, "value": blocks.join("\n\n") },
+            "range": client.encoding.range(page.source.as_bytes(), hover.range),
+        })
+    }
 }
 
 /// 中のどの `` ` `` の並びよりも長い囲みで、囲んだもの。

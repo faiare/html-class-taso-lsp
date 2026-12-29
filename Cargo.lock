@@ -268,7 +268,7 @@ checksum = "761f7b552454df3a39facd848c99d59e54dc22f239195004081b2829a4e40674"
 
 [[package]]
 name = "html-class-taso-lsp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "landlock",
  "libc",

@@ -11,6 +11,12 @@ use std::time::{Duration, Instant};
 use client::Client;
 use serde_json::json;
 use support::{CRASH, configured};
+#[cfg(unix)]
+use {
+    html_class_taso_lsp::tailwind::{Explainer, IDLE, Worker},
+    std::sync::atomic::AtomicBool,
+    support::{LONG, counting, explained, source},
+};
 
 #[allow(dead_code, reason = "一部だけを使う")]
 mod client;
@@ -216,4 +222,141 @@ fn the_child_ends_with_its_parent() {
     let mut written = String::new();
     child.stdout.unwrap().read_to_string(&mut written).unwrap();
     assert_eq!(written, "");
+}
+
+/// 入口 `entry` のクラスを尋ねている子の数。
+#[cfg(unix)]
+fn explaining(entry: &Path) -> usize {
+    let pattern = format!("explain .*{}", entry.display());
+    let found = Command::new("pgrep").args(["-f", &pattern]).output();
+    let found = found.unwrap().stdout;
+    found.iter().filter(|byte| **byte == b'\n').count()
+}
+
+/// 子の数が `count` になるまで待つ。
+#[cfg(unix)]
+fn wait_for_children(entry: &Path, count: usize) {
+    let limit = Instant::now() + Duration::from_secs(20);
+    while explaining(entry) != count {
+        assert!(Instant::now() < limit, "{}: {count}", entry.display());
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// 1 秒尋ねられなければ子は終わり、起動し直しても 1 つだけ。
+#[cfg(unix)]
+#[test]
+fn an_idle_child_ends() {
+    let _alone = alone();
+    let entry = counting("ends-idle");
+    let other = counting("ends-idle-other");
+    let explainer = Explainer::new(Worker::new(SERVER), LONG).unwrap();
+    let ask = |entry: &Path, version| {
+        let found = explained(&explainer, "a", &[source(entry, version, "title")]);
+        assert!(found.is_some());
+    };
+    for (entry, version) in [(&entry, 1), (&entry, 2), (&other, 1)] {
+        let start = Instant::now();
+        ask(entry, version);
+        assert_eq!(explaining(entry), 1, "{:?}", start.elapsed());
+    }
+    assert_eq!(explaining(&entry), 0);
+    drop(explainer);
+    wait_for_children(&other, 0);
+
+    let explainer = Explainer::new(Worker::new(SERVER), IDLE).unwrap();
+    let start = Instant::now();
+    assert!(explained(&explainer, "a", &[source(&other, 1, "title")]).is_some());
+    wait_for_children(&other, 0);
+    // すぐには終わらせない。
+    assert!(
+        start.elapsed() > Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// 口をすべて手放すと、子も終わる。失敗した子も残らない。
+#[cfg(unix)]
+#[test]
+fn a_dropped_explainer_leaves_no_child() {
+    let _alone = alone();
+    let entry = counting("ends-dropped");
+    let explainer = Explainer::new(Worker::new(SERVER), LONG).unwrap();
+    let held = explainer.clone();
+    assert!(explained(&explainer, "a", &[source(&entry, 1, "title")]).is_some());
+    drop(explainer);
+    assert!(explained(&held, "a", &[source(&entry, 1, "title")]).is_some());
+    drop(held);
+    wait_for_children(&entry, 0);
+
+    let worker = Worker::new(SERVER);
+    let session = worker.session(&entry).unwrap();
+    assert_eq!(explaining(&entry), 1);
+    drop(session);
+    // 手放すときに、待ち合わせまで終える。
+    assert_eq!(explaining(&entry), 0);
+
+    let endless = configured(
+        "ends-hung",
+        "module.exports = { classes: [], explain() { for (;;) {} } };",
+    );
+    let mut session = worker.session(&endless).unwrap();
+    assert!(session.explain("a", &AtomicBool::new(false)).is_err());
+    drop(session);
+    assert_eq!(explaining(&endless), 0);
+}
+
+/// 尋ねている途中で強制終了しても、子は残らない。
+#[cfg(unix)]
+#[test]
+fn a_killed_server_leaves_no_explaining_child() {
+    let _alone = alone();
+    let entry = configured(
+        "ends-killed",
+        "module.exports = { classes: ['a'], explain() { for (;;) {} } };",
+    );
+    let root = entry.parent().unwrap();
+    let page = root.join("page.html");
+    let mut client = Client::open(root, &json!({}));
+    client.did_open(&page, "<p class='a'>");
+    let limit = Instant::now() + Duration::from_secs(30);
+    while client.completed(&page, (0, 11)).unwrap().is_empty() {
+        assert!(Instant::now() < limit);
+        thread::sleep(Duration::from_millis(20));
+    }
+    client.send("textDocument/hover", &client::at(&page, 0, 11));
+    wait_for_children(&entry, 1);
+    // 手放すと、サーバーは強制終了される。
+    drop(client);
+    wait_for_children(&entry, 0);
+}
+
+/// 尋ねる子も、抽出の子と同じに囲う。答えられるようになったときには、もうかかっている。
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn an_explaining_child_is_confined() {
+    let _alone = alone();
+    let entry = counting("confined");
+    let _session = Worker::new(SERVER).session(&entry).unwrap();
+    let pattern = format!("explain .*{}", entry.display());
+    let found = Command::new("pgrep").args(["-f", &pattern]).output();
+    let found = String::from_utf8(found.unwrap().stdout).unwrap();
+    let pid = found.trim();
+    if cfg!(target_os = "linux") {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        assert!(status.contains("Seccomp:\t2"), "{status}");
+        return;
+    }
+    // 尋ねる口は C の関数だけなので、Python から呼ぶ。1 なら断られる。
+    let script = "import ctypes, sys
+check = ctypes.CDLL('/usr/lib/libSystem.dylib').sandbox_check
+names = (b'file-write-create', b'network-outbound', b'process-exec*', b'process-fork', b'file-read-data')
+print(*(check(int(sys.argv[1]), name, 0) for name in names))";
+    let checked = Command::new("python3")
+        .args(["-I", "-c", script, pid])
+        .output()
+        .unwrap();
+    let checked = String::from_utf8(checked.stdout).unwrap();
+    assert_eq!(checked.trim(), "1 1 1 1 0");
 }

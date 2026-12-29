@@ -497,3 +497,79 @@ fn opened_stylesheets_are_read_once() {
     assert!(Arc::ptr_eq(sheet, &opened[&path].sheet()));
     assert_eq!(names(&index, &path), ["a", "a-b"]);
 }
+
+/// 入口の版は、使うファイルが変わると、これまでにないものになる。
+#[test]
+fn entries_get_a_new_version_when_their_files_change() {
+    let mut index = index(&[]);
+    let (one, two) = (path("a/app.css"), path("b/app.css"));
+    let theme = path("shared/theme.js");
+    extracted(&mut index, "a/app.css", Catalog::default());
+    extracted(&mut index, "b/app.css", Catalog::default());
+    let version = |index: &Index, entry: &Path| {
+        let mut entries = index.entries();
+        entries.find(|(path, _)| *path == entry).unwrap().1.version
+    };
+    let mut seen = HashSet::from([version(&index, &one), version(&index, &two)]);
+    index.started(&one);
+    index.extracted(&one, Some(Arc::default()), vec![one.clone(), theme.clone()]);
+    // 変更が届いてから抽出するまでに、中身がさらに変わったかもしれない。
+    assert!(seen.insert(version(&index, &one)));
+    index.started(&one);
+    index.extracted(&one, None, vec![one.clone(), theme.clone()]);
+    // 失敗したのなら、変わらない。
+    assert!(seen.contains(&version(&index, &one)));
+
+    let other = version(&index, &two);
+    for changed in [&theme, &one, &theme] {
+        assert!(index.expire(&HashSet::from([changed.as_path()]), &[]));
+        assert!(seen.insert(version(&index, &one)), "{changed:?}");
+        assert_eq!(version(&index, &two), other);
+    }
+    let before = version(&index, &one);
+    let unrelated = path("a/other.js");
+    index.expire(&HashSet::from([unrelated.as_path()]), &[]);
+    assert_eq!(version(&index, &one), before);
+    // 依存パッケージの入れ直し。
+    assert!(index.expire(&HashSet::new(), &[&path("a")]));
+    assert!(seen.insert(version(&index, &one)));
+
+    // 入口でなくなって、また入口になったもの。
+    index.apply([(one.clone(), Some(Arc::new(Summary::default())))], None);
+    index.apply([(one.clone(), Some(support::entry()))], None);
+    assert!(seen.insert(version(&index, &one)));
+}
+
+#[test]
+fn the_nearest_entries_come_with_their_catalogs() {
+    let mut index = index(&[]);
+    assert!(index.nearest_entries(&path("page.html")).is_empty());
+    for (entry, name) in [
+        ("tailwind.config.js", "root"),
+        ("a/two.css", "two"),
+        ("a/one.css", "one"),
+    ] {
+        extracted(&mut index, entry, catalog("4.3.5", &[name], &[]));
+    }
+    // 抽出できていない入口は、近くても使わない。
+    index.apply([(path("a/b/new.css"), Some(support::entry()))], None);
+    let nearest = |index: &Index, name: &str| {
+        let found = index.nearest_entries(&path(name)).into_iter();
+        let found = found.map(|(entry, state, catalog)| {
+            assert!(Arc::ptr_eq(state.catalog.as_ref().unwrap(), catalog));
+            (entry.to_owned(), catalog.classes[0].to_string())
+        });
+        found.collect::<Vec<_>>()
+    };
+    let both = [
+        (path("a/one.css"), "one".to_owned()),
+        (path("a/two.css"), "two".to_owned()),
+    ];
+    assert_eq!(nearest(&index, "a/b/page.html"), both);
+    assert_eq!(nearest(&index, "a/page.html"), both);
+    let catalogs: Vec<_> = index.catalogs_for(&path("a/page.html"));
+    let classes = catalogs.iter().map(|catalog| &*catalog.classes[0]);
+    assert_eq!(classes.collect::<Vec<_>>(), ["one", "two"]);
+    // 作業フォルダーの外。
+    assert!(index.nearest_entries(Path::new("/q/page.html")).is_empty());
+}

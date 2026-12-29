@@ -21,6 +21,7 @@ use crate::language::Language;
 use crate::locale::Locale;
 use crate::page::Page;
 use crate::project;
+use crate::tailwind::Question;
 
 /// 開いているファイル。
 #[derive(Clone)]
@@ -186,8 +187,23 @@ pub fn error(code: ErrorCode, message: &str) -> ResponseError {
 /// 結果の JSON。別のスレッドで文字列にしておき、メインループを待たせない。
 pub struct Answer(pub String);
 
+/// 答えを作った結果。
+pub enum Outcome {
+    Ready(Answer),
+    /// 索引を待つ。
+    Waits,
+    /// Tailwind に尋ねてから、仕上げる。
+    Asks(Question, Box<hover::Draft>),
+}
+
+impl From<Value> for Answer {
+    fn from(value: Value) -> Self {
+        Self(value.to_string())
+    }
+}
+
 impl Query {
-    /// 答えを作る。索引が要るのに `has_index` でなければ `None`。
+    /// 答えを作る。索引が要るのに `has_index` でなければ [`Outcome::Waits`]。
     ///
     /// `cancelled` が立っていれば、答えは捨てられるので、作らない。
     pub fn answer(
@@ -196,7 +212,7 @@ impl Query {
         client: Client,
         has_index: bool,
         cancelled: &AtomicBool,
-    ) -> Option<Answer> {
+    ) -> Outcome {
         let path = &self.path;
         let is_cancelled = cancelled.load(Ordering::Relaxed);
         let found = if is_cancelled
@@ -204,14 +220,20 @@ impl Query {
         {
             Value::Null
         } else if !has_index {
-            return None;
+            return Outcome::Waits;
         } else {
             match self.kind {
                 Kind::Completion(position) => completion::answer(snapshot, path, position, client),
                 Kind::Definition(position) => definition::answer(snapshot, path, position, client),
-                Kind::Hover(position) => hover::answer(snapshot, path, position, client),
+                Kind::Hover(position) => match hover::draft(snapshot, path, position, client) {
+                    None => Value::Null,
+                    Some(mut draft) => match draft.question() {
+                        Some(question) => return Outcome::Asks(question, Box::new(draft)),
+                        None => draft.finish(None),
+                    },
+                },
             }
         };
-        Some(Answer(found.to_string()))
+        Outcome::Ready(found.into())
     }
 }

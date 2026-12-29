@@ -52,6 +52,7 @@ exports.__unstable__loadDesignSystem = async css => ({
   theme: { prefix: css.includes('prefix(tw)') ? 'tw' : null },
   getClassList: () => ['p-4', '-m-4', 'w-1/2', ...(css.match(/--x-\w+/g) ?? []).map(name => name.slice(4))]
     .map((name, at) => [name, { modifiers: at % 2 ? ['5', '50'] : [] }]),
+  candidatesToCss: names => names.map(name => (/^(?:tw:)?(?:hover:)?(?:p-|--x-|one|two)/.test(name) ? `.a {\n  name: ${JSON.stringify(name)};\n}\n` : null)),
   getVariants: () => [
     { name: 'hover', values: [], isArbitrary: false, hasDash: true },
     { name: 'group', values: ['hover', 'focus'], isArbitrary: true, hasDash: true },
@@ -475,7 +476,13 @@ class Session:
                 if document.language not in STYLES
             ]
             for method, params in asked:
-                answers = [self.settled(server, method, params) for server in (self.server, fresh)]
+                until = time.monotonic() + SETTLED
+                while True:
+                    answers = [self.settled(server, method, params) for server in (self.server, fresh)]
+                    # Tailwind のクラスのホバーは、抽出が終わるまで空になる。補完と違い、途中だとは分からない。
+                    if answers[0] == answers[1] or not method.endswith("hover") or time.monotonic() > until:
+                        break
+                    time.sleep(0.02)
                 if answers[0] != answers[1]:
                     shown = [json.dumps(one, ensure_ascii=False) for one in answers]
                     at = next((at for at, (one, other) in enumerate(zip(*shown)) if one != other), 0)

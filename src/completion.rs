@@ -9,7 +9,7 @@ use crate::classes::{ClassList, Escape, Shape};
 use crate::index::Index;
 use crate::language::Language;
 use crate::page::{Page, Use};
-use crate::tailwind::Catalog;
+use crate::tailwind::{Catalog, MAX_NAME};
 use crate::text::{TextRange, is_hidden};
 
 /// 一度に返す候補の数の上限。Tailwind の一覧は、2 万を超える。
@@ -18,8 +18,6 @@ pub const MAX_ITEMS: usize = 200;
 const MAX_VARIANTS: usize = 50;
 /// 合うものがこれだけ溜まるたびに、先の [`MAX_ITEMS`] 個に絞る。
 const MAX_FOUND: usize = 4 * MAX_ITEMS;
-/// 候補にする名前の長さの上限。これより長いものは、人の書いた名前ではない。
-const MAX_NAME: usize = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ItemKind {
@@ -180,15 +178,12 @@ pub fn complete(index: &Index, path: &Path, page: &Page, offset: u32) -> Option<
     };
     for catalog in &catalogs {
         let origin = Origin::Tailwind(catalog);
-        if let Some(prefix) = &catalog.prefix {
-            let rest = variants.strip_prefix(&**prefix);
-            if !rest.is_some_and(|rest| rest.starts_with(':')) {
-                // 接頭辞は、いちばん前にだけ書ける。
-                if before.is_empty() {
-                    stacked.add_owned(ItemKind::Variant, format!("{prefix}:"), origin);
-                }
-                continue;
+        if let Some(prefix) = missing_prefix(catalog, &variants) {
+            // 接頭辞は、いちばん前にだけ書ける。
+            if before.is_empty() {
+                stacked.add_owned(ItemKind::Variant, format!("{prefix}:"), origin);
             }
+            continue;
         }
         for name in &catalog.classes {
             names.add(ItemKind::Utility, name, origin);
@@ -395,6 +390,32 @@ fn modified<'a>(catalog: &'a Catalog, typed: &str) -> impl Iterator<Item = Strin
         groups.filter(move |group| at.is_some_and(|at| group.classes.binary_search(&at).is_ok()));
     let values = groups.flat_map(|group| &group.values);
     values.map(move |value| format!("{base}/{value}"))
+}
+
+/// 書かれた `name` が、`catalog` の一覧にあるか。バリアント・`!`・`/` の後ろの値は除いて比べる。
+///
+/// 一覧にない有効なクラスもある（`p-[3px]` など）。
+#[must_use]
+pub fn is_listed(catalog: &Catalog, name: &str) -> bool {
+    let (variants, rest) = name.split_at(variants_end(name));
+    if missing_prefix(catalog, variants).is_some() {
+        return false;
+    }
+    let rest = rest.strip_prefix('!').unwrap_or(rest);
+    let after = rest.strip_suffix('!').filter(|_| !catalog.is_v3());
+    let rest = after.unwrap_or(rest);
+    // `w-1/2` は、これで 1 つの名前。
+    let base = rest.rsplit_once('/').map(|(base, _)| base);
+    let mut classes = catalog.classes.iter();
+    classes.any(|class| **class == *rest || base == Some(&**class))
+}
+
+/// 重ねた `variants` の初めに要る、v4 の接頭辞。書かれているか、要らなければ `None`。
+fn missing_prefix<'a>(catalog: &'a Catalog, variants: &str) -> Option<&'a str> {
+    let prefix = catalog.prefix.as_deref()?;
+    let rest = variants.strip_prefix(prefix);
+    let is_written = rest.is_some_and(|rest| rest.starts_with(':'));
+    (!is_written).then_some(prefix)
 }
 
 /// 重ねたバリアントの終わり。なければ 0。`[&:hover]` の中の `:` では区切らない。

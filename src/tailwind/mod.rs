@@ -1,10 +1,11 @@
-//! プロジェクトに入っている Tailwind を動かして、クラスとバリアントの一覧を抽出する。
+//! プロジェクトに入っている Tailwind を動かして、クラスとバリアントの一覧を抽出し、クラスの CSS を尋ねる。
 //!
 //! クラスの知識は持たない。版ごとの違いは、すべて `js/` の中で吸収する。
 
 mod confine;
 mod runtime;
 mod script;
+mod session;
 mod worker;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::styles::{Import, Sheet};
+pub use session::{Explained, Explainer, IDLE, Question, Session, Source};
 pub use worker::{Worker, answer_if_asked};
 
 /// 抽出の結果を JSON にしたものの長さの上限。本物の Tailwind では、1 MB ほど。
@@ -23,7 +25,7 @@ const MAX_CLASSES: usize = 200_000;
 /// バリアントと、それぞれの値などを、すべて合わせた数の上限。
 const MAX_OTHERS: usize = 300_000;
 /// 1 つの名前の、バイトでの長さの上限。
-const MAX_NAME: usize = 1000;
+pub(crate) const MAX_NAME: usize = 1000;
 
 /// 1 つの入口から抽出した一覧。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

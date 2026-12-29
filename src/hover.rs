@@ -1,15 +1,20 @@
 //! 指したクラスの規則を見せる文。
+//!
+//! スタイルシートのものは、ここで作る。Tailwind のものは、ほかのプロセスに尋ねる（[`Question`]）ので、答えが
+//! 届いてから加える。
 
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::definition::declarations;
+use crate::completion::is_listed;
+use crate::definition::{declarations, word_at};
 use crate::index::Index;
 use crate::language::{Language, Syntax};
 use crate::page::Page;
 use crate::styles;
+use crate::tailwind::{Explained, Question, Source};
 use crate::text::TextRange;
 
 /// 見せる規則の数と、1 つの長さと行数の上限。
@@ -19,12 +24,16 @@ const MAX_LINES: usize = 40;
 /// 外側の `@media` などの、見せる数と、1 つの長さの上限。
 const MAX_OUTER: usize = 8;
 const MAX_PRELUDE: usize = 200;
+/// 見せる Tailwind の版の長さの上限。
+const MAX_VERSION: usize = 40;
 
 pub struct Hover {
     pub range: TextRange,
     pub rules: Vec<Rule>,
     /// 見せなかった規則の数。
     pub omitted: usize,
+    /// Tailwind のクラスかもしれなければ、尋ねること。
+    pub question: Option<Question>,
 }
 
 pub struct Rule {
@@ -33,7 +42,51 @@ pub struct Rule {
     pub text: String,
 }
 
+impl Rule {
+    /// Tailwind の答えた規則。
+    #[must_use]
+    pub fn generated(Explained { title, css }: &Explained) -> Self {
+        Self {
+            syntax: Syntax::Css,
+            text: format!("/* {title} */\n{}", nested(&[], css.trim_end())),
+        }
+    }
+}
+
+/// `name` を尋ねる、`path` に当てる Tailwind の入口。一覧に名前のあるものを先にする。
+///
+/// 答えを待つと、子の用意の分だけ遅れる。スタイルシートのクラスで（`is_declared`）、どの一覧にもなければ、
+/// 尋ねない。
+fn question(index: &Index, path: &Path, name: &str, is_declared: bool) -> Option<Question> {
+    let mut entries = index.nearest_entries(path);
+    if is_declared || entries.len() > 1 {
+        let (listed, others): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|(_, _, catalog)| is_listed(catalog, name));
+        if is_declared && listed.is_empty() {
+            return None;
+        }
+        entries = listed;
+        entries.extend(others);
+    }
+    let sources = entries.into_iter().map(|(entry, state, catalog)| {
+        let version = catalog.version.chars().filter(|part| !part.is_control());
+        let version: String = version.take(MAX_VERSION).collect();
+        let title = format!("Tailwind CSS {version} ({})", index.shown_name(entry));
+        Source {
+            entry: entry.to_owned(),
+            version: state.version,
+            title: title.replace("*/", "* /"),
+        }
+    });
+    let sources: Vec<_> = sources.collect();
+    let name = name.to_owned();
+    (!sources.is_empty()).then_some(Question { name, sources })
+}
+
 /// カーソル `offset` のクラスの規則。`text` は、ファイルの中身を読む口。
+///
+/// 見せる規則も、尋ねることもなければ `None`。
 pub fn hover(
     index: &Index,
     path: &Path,
@@ -41,11 +94,15 @@ pub fn hover(
     offset: u32,
     text: impl Fn(&Path) -> Option<Arc<str>>,
 ) -> Option<Hover> {
-    let pointed = declarations(index, path, page, offset)?;
-    let count = pointed.places.len() + pointed.omitted;
+    let (word, _) = word_at(page, offset)?;
+    let pointed = declarations(index, path, page, offset);
+    let (places, omitted) = pointed.map_or_else(Default::default, |pointed| {
+        (pointed.places, pointed.omitted)
+    });
+    let count = places.len() + omitted;
     let mut sources = HashMap::new();
     let mut rules = Vec::new();
-    for place in &pointed.places[..pointed.places.len().min(MAX_RULES)] {
+    for place in places.iter().take(MAX_RULES) {
         let source = sources.entry(&place.path);
         let Some(source) = source.or_insert_with(|| text(&place.path)) else {
             continue;
@@ -77,10 +134,17 @@ pub fn hover(
             text: format!("/* {name}:{line} */\n{}", nested(&outer, rule)),
         });
     }
-    (!rules.is_empty()).then(|| Hover {
-        range: pointed.range,
-        omitted: count - rules.len(),
+    let question = question(index, path, &word.name, !rules.is_empty());
+    let omitted = if rules.is_empty() {
+        0
+    } else {
+        count - rules.len()
+    };
+    (!rules.is_empty() || question.is_some()).then_some(Hover {
+        range: word.range,
         rules,
+        omitted,
+        question,
     })
 }
 

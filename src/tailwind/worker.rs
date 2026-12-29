@@ -12,13 +12,15 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{Catalog, Failure, MAX_ANSWER, confine, extract, runtime};
+use serde::Serialize;
+
+use super::{Catalog, Failure, MAX_ANSWER, confine, extract, runtime, session};
 use crate::log;
 
 /// 子として起動した印。後ろに、親の版と入口のパスが続く。
@@ -26,7 +28,7 @@ const ARGUMENT: &str = "--extract";
 /// 動いている間に実行ファイルが置き換わると、別の版が起動する。
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// 1 度の抽出にかけてよい時間。実測は、遅いものでも 1 秒ほど。
+/// 1 度の抽出か、クラスの CSS を答える用意にかけてよい時間。実測は、遅いものでも 1 秒ほど。
 const TIME: Duration = Duration::from_secs(20);
 /// 子の標準エラーの長さ。子は、記録をこれより短くする。
 const MAX_ERRORS: usize = 64 << 10;
@@ -45,7 +47,7 @@ const PASSED: &[&str] = if cfg!(windows) {
 #[derive(Clone, Debug)]
 pub struct Worker {
     program: PathBuf,
-    time: Duration,
+    pub(super) time: Duration,
     /// 囲いの足りないことを、もう記録したか。入口ごとに繰り返さない。
     has_noted: Arc<AtomicBool>,
 }
@@ -86,10 +88,7 @@ impl Worker {
     ///
     /// Tailwind が入っていないか、設定が動かないか、上限を超えたとき。
     pub fn extract(&self, path: &Path) -> Result<Catalog, Failure> {
-        let mut running = Running(self.start(path).map_err(|error| {
-            let program = self.program.display();
-            Failure::Broken(format!("cannot start {program}: {error}"))
-        })?);
+        let mut running = self.start(ARGUMENT, path, Stdio::piped())?;
         let end = Instant::now() + self.time;
         let (sender, streams) = channel();
         let child = &mut running.0;
@@ -166,7 +165,11 @@ impl Worker {
         answer?.checked()
     }
 
-    fn start(&self, path: &Path) -> io::Result<Child> {
+    /// `mode` で始まる引数を付けて、自分自身を起動する。
+    pub(super) fn start(&self, mode: &str, path: &Path, errors: Stdio) -> Result<Running, Failure> {
+        /// macOS では、同時に起動すると、ほかの子の標準入力が漏れて、閉じても終わりが届かない。
+        static STARTING: Mutex<()> = Mutex::new(());
+
         let mut command = Command::new(&self.program);
         #[cfg(windows)]
         {
@@ -176,15 +179,20 @@ impl Worker {
         }
         let passed = PASSED.iter();
         let passed = passed.filter_map(|name| Some((name, env::var_os(name)?)));
-        command
-            .args([ARGUMENT, VERSION])
+        let _alone = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let child = command
+            .args([mode, VERSION])
             .arg(path)
             .env_clear()
             .envs(passed)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(errors)
+            .spawn();
+        child.map(Running).map_err(|error| {
+            let program = self.program.display();
+            Failure::Broken(format!("cannot start {program}: {error}"))
+        })
     }
 }
 
@@ -231,7 +239,7 @@ fn read(
 }
 
 /// 動いている子。どう抜けても、終わらせて待ち合わせる。
-struct Running(Child);
+pub(super) struct Running(pub(super) Child);
 
 impl Running {
     /// もう終わっていれば、その終わり方を返す。
@@ -249,12 +257,21 @@ impl Drop for Running {
 
 // ここから下は、子の側。
 
-/// 抽出のために起動されたのなら、結果を標準出力に書いて終わる。`main` の初めに呼ぶ。
+/// 抽出か、クラスの説明のために起動されたのなら、結果を標準出力に書いて終わる。`main` の初めに呼ぶ。
 pub fn answer_if_asked() {
     let mut arguments = env::args_os().skip(1);
-    if arguments.next().is_some_and(|first| first == ARGUMENT) {
-        answer(&work(arguments));
+    match arguments.next() {
+        Some(first) if first == ARGUMENT => answer(&work(arguments)),
+        Some(first) if first == session::ARGUMENT => answer(&session::serve(arguments)),
+        _ => {}
     }
+}
+
+/// 別のスレッドで見張る。
+pub(super) fn watch(name: &str, work: impl FnOnce() + Send + 'static) -> Result<(), Failure> {
+    let watcher = thread::Builder::new().name(name.into()).spawn(work);
+    let started = watcher.map(drop);
+    started.map_err(|error| Failure::Broken(format!("cannot start a thread: {error}")))
 }
 
 fn work(arguments: impl Iterator<Item = OsString>) -> Result<Catalog, Failure> {
@@ -265,17 +282,13 @@ fn work(arguments: impl Iterator<Item = OsString>) -> Result<Catalog, Failure> {
         writeln!(output, "{}", cause.replace('\n', " ")).ok();
         output.flush().ok();
     }
-    let watch = |name: &str, work: fn()| {
-        let watcher = thread::Builder::new().name(name.into()).spawn(work);
-        watcher.map_err(|error| Failure::Broken(format!("cannot start a thread: {error}")))
-    };
     watch("parent", end_with_parent)?;
     watch("memory", limit_memory)?;
     extract(&entry)
 }
 
 /// 渡された入口。親が別の版なら断る。
-fn entry(mut arguments: impl Iterator<Item = OsString>) -> Result<PathBuf, Failure> {
+pub(super) fn entry(mut arguments: impl Iterator<Item = OsString>) -> Result<PathBuf, Failure> {
     let broken = |cause: &str| Failure::Broken(cause.to_owned());
     if arguments.next().is_none_or(|version| version != VERSION) {
         return Err(broken("the server was updated; restart it"));
@@ -296,7 +309,7 @@ pub(super) fn set_up_process() -> Result<(), String> {
 }
 
 /// 初めの 1 つだけを書いて終わる。
-fn answer(result: &Result<Catalog, Failure>) -> ! {
+fn answer(result: &Result<impl Serialize, Failure>) -> ! {
     let mut written = serde_json::to_vec(result).unwrap_or_default();
     if written.len() > MAX_ANSWER {
         let failure: Result<(), _> = Err(Failure::too_large());
@@ -316,10 +329,11 @@ fn end_with_parent() {
 }
 
 /// 処理系の上限は、TypeScript の変換や、スタックには効かない。
-fn limit_memory() {
+pub(super) fn limit_memory() {
     while let Some(used) = memory_used() {
         if used > MEMORY {
-            answer(&Err(Failure::Broken(runtime::too_much_memory(MEMORY))));
+            let cause = runtime::too_much_memory(MEMORY);
+            answer(&Err::<(), _>(Failure::Broken(cause)));
         }
         thread::sleep(MEMORY_INTERVAL);
     }

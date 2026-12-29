@@ -18,7 +18,9 @@ language servers for HTML, TypeScript, Vue and so on, and answers nothing outsid
 - The same in `@apply`, in stylesheets and `<style>` elements. Tailwind CSS 3 can also apply the
   classes of the same stylesheet, so these are offered there as well. Less rewrites a few names, such
   as `inset-0.5`, before Tailwind CSS sees them
-- Hover and go to definition for the classes in stylesheets
+- Hover for the classes in stylesheets, and for Tailwind CSS classes with the CSS that Tailwind CSS
+  generates for them. This includes classes that are not in the completion list, such as `p-[3px]`
+- Go to definition for the classes in stylesheets
 
 Matches at the beginning of a name come first, then matches in the middle. A list holds at most 200
 items; clients ask again as you type.
@@ -62,14 +64,21 @@ the editor is enough for changes in the entry itself. If it fails, the previous 
 Opening a project runs its Tailwind configuration, as building the project does. The code has no means
 to write files, use the network or start other programs. It can read any file that you can read,
 including files outside the workspace, except those under `/proc`, `/sys` and `/dev`. What it reads can
-appear only in the completion list and in the log on standard error.
+appear only in the completion list, in the hover and in the log on standard error.
 
 The configuration runs in a separate process: the server starts its own executable again for each
 entry, one at a time, without your environment variables. The process is stopped after 20 seconds, or
 when it uses more than 1 GB of memory (on macOS and Linux). If it crashes or is stopped, the server
 keeps running, and the entry is tried again when a file it depends on changes.
 
-Before that process runs any code of the project, the operating system takes away what the code should
+Hovering over a class starts another such process, which asks Tailwind CSS for the CSS of the class.
+It stays for the next hover, so only the first one waits for the configuration, and ends one second
+after the last. There is at most one at a time, and it is stopped when it needs more than 20 seconds to
+start or 5 seconds for a class. A class that is in a stylesheet but not in the list of Tailwind CSS is
+shown without asking. The CSS is shown as Tailwind CSS generates it, except for the `@property` rules
+that version 4 adds at the top level. With version 4, sizes and colors are references to theme variables.
+
+Before either process runs any code of the project, the operating system takes away what the code should
 not be able to do, in case it escapes from the JavaScript engine:
 
 - On macOS, the process cannot write files, use the network or start programs.

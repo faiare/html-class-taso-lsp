@@ -8,12 +8,13 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::completion::is_listed;
 use crate::definition::{declarations, word_at};
 use crate::index::Index;
 use crate::language::{Language, Syntax};
 use crate::page::Page;
 use crate::styles;
-use crate::tailwind::{Explained, MAX_NAME, Question, Source};
+use crate::tailwind::{Explained, Question, Source};
 use crate::text::TextRange;
 
 /// 見せる規則の数と、1 つの長さと行数の上限。
@@ -52,13 +53,23 @@ impl Rule {
     }
 }
 
-/// `name` を尋ねる、`path` に当てる Tailwind の入口。
-fn question(index: &Index, path: &Path, name: &str) -> Option<Question> {
-    if name.len() > MAX_NAME {
-        return None;
+/// `name` を尋ねる、`path` に当てる Tailwind の入口。一覧に名前のあるものを先にする。
+///
+/// 答えを待つと、子の用意の分だけ遅れる。スタイルシートのクラスで（`is_declared`）、どの一覧にもなければ、
+/// 尋ねない。
+fn question(index: &Index, path: &Path, name: &str, is_declared: bool) -> Option<Question> {
+    let mut entries = index.nearest_entries(path);
+    if is_declared || entries.len() > 1 {
+        let (listed, others): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|(_, _, catalog)| is_listed(catalog, name));
+        if is_declared && listed.is_empty() {
+            return None;
+        }
+        entries = listed;
+        entries.extend(others);
     }
-    let entries = index.nearest_entries(path).into_iter();
-    let sources = entries.map(|(entry, state, catalog)| {
+    let sources = entries.into_iter().map(|(entry, state, catalog)| {
         let version = catalog.version.chars().filter(|part| !part.is_control());
         let version: String = version.take(MAX_VERSION).collect();
         let title = format!("Tailwind CSS {version} ({})", index.shown_name(entry));
@@ -84,7 +95,6 @@ pub fn hover(
     text: impl Fn(&Path) -> Option<Arc<str>>,
 ) -> Option<Hover> {
     let (word, _) = word_at(page, offset)?;
-    let question = question(index, path, &word.name);
     let pointed = declarations(index, path, page, offset);
     let (places, omitted) = pointed.map_or_else(Default::default, |pointed| {
         (pointed.places, pointed.omitted)
@@ -124,6 +134,7 @@ pub fn hover(
             text: format!("/* {name}:{line} */\n{}", nested(&outer, rule)),
         });
     }
+    let question = question(index, path, &word.name, !rules.is_empty());
     let omitted = if rules.is_empty() {
         0
     } else {

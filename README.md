@@ -74,7 +74,8 @@ keeps running, and the entry is tried again when a file it depends on changes.
 Hovering over a class starts another such process, which asks Tailwind CSS for the CSS of the class.
 It stays for the next hover, so only the first one waits for the configuration, and ends one second
 after the last. There is at most one at a time, and it is stopped when it needs more than 20 seconds to
-start or 5 seconds for a class. The CSS is shown as Tailwind CSS generates it, except for the `@property` rules
+start or 5 seconds for a class. A class that is in a stylesheet but not in the list of Tailwind CSS is
+shown without asking. The CSS is shown as Tailwind CSS generates it, except for the `@property` rules
 that version 4 adds at the top level. With version 4, sizes and colors are references to theme variables.
 
 Before either process runs any code of the project, the operating system takes away what the code should
